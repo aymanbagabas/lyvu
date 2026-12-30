@@ -1,0 +1,70 @@
+# lyvu
+
+Lyrics, song stories, and artist details for the song that plays now, in
+your terminal. The interface follows the old
+[Lyvi](https://github.com/ok100/lyvi/tree/legacy): one column of text, a bold
+`Artist - Title` header, and a status bar with the view and the scroll
+position. Lyvu adds a progress bar and playback buttons.
+
+```
+ Queen - Bohemian Rhapsody
+
+ Is this the real life?
+ Is this just fantasy?
+ ...
+──────────╼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+<< || >> 1:07 / 5:55                               lyrics       Top
+```
+
+- **Player detection and controls:** [nowplaying](https://github.com/aymanbagabas/nowplaying),
+  which reads the native media API of each system: MediaRemote on macOS,
+  MPRIS on Linux and the BSDs, and the system media controls on Windows.
+- **Terminal UI:** [uncurses](https://github.com/aymanbagabas/uncurses).
+- **Lyrics:** [LRCLIB](https://lrclib.net). Synced lyrics follow the song:
+  lines already sung are regular, and lines to come are faint. The sung line
+  is bold. When LRCLIB has word times for the song, the words of the sung
+  line turn bold one by one, and the rest of that line stays faint. Lyvu prefers
+  a record with word times, then one with line times, then plain lyrics.
+- **Song and artist details:** [MusicBrainz](https://musicbrainz.org) for
+  credits and members, and Wikipedia, through Wikidata, for the story of the
+  song and the biography of the artist.
+
+## Run
+
+```sh
+cargo run --release
+cargo run --release -- --player spotify   # follow one player
+```
+
+## Keys
+
+| Key | Action |
+|---|---|
+| `a`, `Tab`, `1` `2` `3` | Change the view: lyrics, song, artist |
+| `j` `k`, `↑` `↓`, `g` `G` | Scroll |
+| `u` `d`, `Page Up` `Page Down` | Scroll a page up or down |
+| `f` | Follow the sung line again after a scroll |
+| `Space`, `[` `]` | Play or pause, previous or next track |
+| `←` `→` | Seek 5 seconds |
+| `+` `-` | Show the lyrics sooner or later, in steps of 0.25 seconds |
+| `p` | Follow the next player |
+| `r` | Load the view again |
+| `h` | Show or hide the header, the progress bar, and the status bar |
+| `?` | Show the help |
+| `q` | Quit |
+
+## Mouse
+
+| Where | Action |
+|---|---|
+| Lyrics line | Click to seek to the line |
+| `<<` `\|>` `>>` | Click for previous, play or pause, next. `\|>` shows `\|\|` while the song plays. |
+| Progress bar | Click or drag to seek. While you drag, the lyrics and the time show the new position |
+| Time, progress bar | Turn the wheel to seek 5 seconds |
+| View name | Click to go to the next view |
+| `follow` | Click to follow the sung line again |
+| Link | Click to open it in the browser |
+| Text | Turn the wheel to scroll |
+
+The pointer becomes a hand over a clickable item in terminals that support
+pointer shapes.
