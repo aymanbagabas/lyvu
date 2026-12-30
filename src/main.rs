@@ -1,12 +1,15 @@
 //! Lyvu: lyrics, song stories, and artist details for the song that plays
 //! now, with player controls.
 
+mod cache;
 mod lrc;
 mod net;
 mod ui;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +46,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("← →", "Seek 5 seconds"),
     ("+ -", "Show the lyrics sooner or later"),
     ("p", "Follow the next player"),
-    ("r", "Load the view again"),
+    ("r", "Load the view again, and update the cache"),
     ("h", "Show or hide the header and the bars"),
     ("?", "Show or hide this help"),
     ("q", "Quit"),
@@ -151,6 +154,8 @@ pub struct State {
     status_at: Instant,
     pub track: Option<Track>,
     generation: u64,
+    /// The generation, for the cache writes of the worker threads.
+    live: Arc<AtomicU64>,
     pub lyrics: Load<Option<Lyrics>>,
     pub song: Load<Doc>,
     pub artist: Load<Option<Doc>>,
@@ -169,6 +174,8 @@ pub struct State {
     pub scrub: Option<Duration>,
     /// How much sooner the lyrics show, in milliseconds.
     pub offset_ms: i64,
+    /// Set by `r`: the next load skips the cache.
+    refresh: bool,
     tx: Sender<(u64, Fetched)>,
 }
 
@@ -183,6 +190,7 @@ impl State {
             status_at: Instant::now(),
             track: None,
             generation: 0,
+            live: Arc::new(AtomicU64::new(0)),
             lyrics: Load::Idle,
             song: Load::Idle,
             artist: Load::Idle,
@@ -196,6 +204,7 @@ impl State {
             hover: None,
             scrub: None,
             offset_ms: 0,
+            refresh: false,
             tx,
         }
     }
@@ -298,7 +307,8 @@ impl State {
             }
             (_, new) => {
                 self.track = new;
-                self.generation += 1;
+                self.next_generation();
+                self.refresh = false;
                 self.lyrics = Load::Idle;
                 self.song = Load::Idle;
                 self.artist = Load::Idle;
@@ -316,24 +326,59 @@ impl State {
             return;
         };
         let generation = self.generation;
+        // After `r`, skip the cache and replace its entries.
+        let refresh = std::mem::take(&mut self.refresh);
+        let key = cache::track_key(&track);
+        let writer = |kind| cache::Writer::new(kind, key.clone(), generation, self.live.clone());
         if let Load::Idle = self.lyrics {
             self.lyrics = Load::Loading;
-            let track = track.clone();
+            let (track, cache) = (track.clone(), writer("lyrics"));
             spawn(&self.tx, generation, move || {
-                Fetched::Lyrics(net::lyrics(&track))
+                if !refresh && let Some(hit) = cache.load() {
+                    return Fetched::Lyrics(Ok(Some(hit.value)));
+                }
+                let r = net::lyrics(&track);
+                if let Ok(Some(lyrics)) = &r {
+                    cache.store(lyrics, true);
+                }
+                Fetched::Lyrics(r)
             });
         }
+        // Song and artist: the cache, or Wikidata, shows first. Then
+        // MusicBrainz, which is slow, fills the gaps. Only a document from
+        // sources that all answered goes in the cache. An entry without the
+        // MusicBrainz part is incomplete, and the next load tries it again.
         match self.view {
             View::Song if matches!(self.song, Load::Idle) => {
                 self.song = Load::Loading;
+                let cache = writer("song");
                 spawn_each(&self.tx, generation, move |send| {
-                    let r = net::song(&track);
-                    let doc = r.as_ref().ok().cloned();
-                    send(Fetched::Song(r));
-                    // MusicBrainz is slow, so it fills the gaps after the
-                    // view shows. When it fails, the view stays as it is.
-                    if let Ok(Some(more)) = net::song_more(&track, doc) {
-                        send(Fetched::SongMore(more));
+                    let (doc, ok) = match cache.load::<Doc>().filter(|_| !refresh) {
+                        Some(hit) if hit.complete => return send(Fetched::Song(Ok(hit.value))),
+                        Some(hit) => {
+                            send(Fetched::Song(Ok(hit.value.clone())));
+                            (Some(hit.value), true)
+                        }
+                        None => {
+                            let r = net::song(&track);
+                            let ok = r.as_ref().is_ok_and(|d| !net::is_partial(d));
+                            let doc = r.as_ref().ok().filter(|d| net::has_facts(d)).cloned();
+                            if let Some(doc) = doc.as_ref().filter(|_| ok) {
+                                cache.store(doc, false);
+                            }
+                            send(Fetched::Song(r));
+                            (doc, ok)
+                        }
+                    };
+                    // When MusicBrainz fails, the view and the cache entry stay
+                    // as they are.
+                    if let Ok(more) = net::song_more(&track, doc.clone()) {
+                        if let Some(full) = more.doc.as_ref().or(doc.as_ref()).filter(|_| ok) {
+                            cache.store(full, more.complete);
+                        }
+                        if let Some(full) = more.doc {
+                            send(Fetched::SongMore(full));
+                        }
                     }
                 });
             }
@@ -342,18 +387,59 @@ impl State {
             }
             View::Artist if matches!(self.artist, Load::Idle) => {
                 self.artist = Load::Loading;
+                let cache = cache::Writer::new(
+                    "artist",
+                    track.artist.to_lowercase(),
+                    generation,
+                    self.live.clone(),
+                );
                 spawn_each(&self.tx, generation, move |send| {
-                    let first = net::first_artist(&track.artist);
-                    let mut name = track.artist.as_str();
-                    let mut r = net::artist(name);
-                    if matches!(r, Ok(None)) && first != name {
-                        name = first;
-                        r = net::artist(name);
+                    #[derive(serde::Serialize, serde::Deserialize)]
+                    struct Found {
+                        /// The name that the sources know.
+                        name: String,
+                        doc: Doc,
                     }
-                    let doc = r.as_ref().ok().cloned().flatten();
-                    send(Fetched::Artist(r));
-                    if let Ok(Some(more)) = net::artist_more(name, doc) {
-                        send(Fetched::ArtistMore(more));
+                    let (found, ok) = match cache.load::<Found>().filter(|_| !refresh) {
+                        Some(hit) if hit.complete => {
+                            return send(Fetched::Artist(Ok(Some(hit.value.doc))));
+                        }
+                        Some(hit) => {
+                            send(Fetched::Artist(Ok(Some(hit.value.doc.clone()))));
+                            (Some(hit.value), true)
+                        }
+                        None => {
+                            let first = net::first_artist(&track.artist);
+                            let mut name = track.artist.as_str();
+                            let mut r = net::artist(name);
+                            if matches!(r, Ok(None)) && first != name {
+                                name = first;
+                                r = net::artist(name);
+                            }
+                            let ok = r.is_ok();
+                            let found = r.as_ref().ok().cloned().flatten().map(|doc| Found {
+                                name: name.to_owned(),
+                                doc,
+                            });
+                            if let Some(found) = &found {
+                                cache.store(found, false);
+                            }
+                            send(Fetched::Artist(r));
+                            (found, ok)
+                        }
+                    };
+                    let name = found.as_ref().map_or_else(
+                        || net::first_artist(&track.artist).to_owned(),
+                        |f| f.name.clone(),
+                    );
+                    let doc = found.map(|f| f.doc);
+                    if let Ok(more) = net::artist_more(&name, doc.clone()) {
+                        if let Some(doc) = more.doc.clone().or(doc).filter(|_| ok) {
+                            cache.store(&Found { name, doc }, more.complete);
+                        }
+                        if let Some(full) = more.doc {
+                            send(Fetched::ArtistMore(full));
+                        }
                     }
                 });
             }
@@ -377,9 +463,15 @@ impl State {
         }
     }
 
+    fn next_generation(&mut self) {
+        self.generation += 1;
+        self.live.store(self.generation, Ordering::Relaxed);
+    }
+
     fn reload(&mut self) {
         // The new generation drops all loads in flight, so start them again.
-        self.generation += 1;
+        self.next_generation();
+        self.refresh = true;
         let view = self.view;
         if view == View::Lyrics || matches!(self.lyrics, Load::Loading) {
             self.lyrics = Load::Idle;
@@ -744,6 +836,7 @@ fn main() {
     let watch = client
         .watch()
         .unwrap_or_else(|e| fail(&format!("cannot watch the players: {e}")));
+    thread::spawn(cache::prune);
     if let Err(err) = run(client, watch, pinned) {
         fail(&err.to_string());
     }

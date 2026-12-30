@@ -31,6 +31,12 @@ position. Lyvu adds a progress bar and playback buttons.
   biography of the artist. [MusicBrainz](https://musicbrainz.org) then adds
   more credits, genres, and the roles of band members in the background. It
   is often busy, so the view shows first and does not wait for it.
+- **Cache:** Lyvu keeps the lyrics and details that it finds in the user
+  cache directory (`~/Library/Caches/lyvu` on macOS, `$XDG_CACHE_HOME/lyvu`
+  or `~/.cache/lyvu` on Linux, and `%LOCALAPPDATA%\lyvu` on Windows). A
+  cached song loads with no requests. Press `r` to load the view again and
+  replace its cache entry. Lyvu removes entries that it did not use for 90
+  days.
 
 ## Run
 
@@ -51,7 +57,7 @@ cargo run --release -- --player spotify   # follow one player
 | `←` `→` | Seek 5 seconds |
 | `+` `-` | Show the lyrics sooner or later, in steps of 0.25 seconds |
 | `p` | Follow the next player |
-| `r` | Load the view again |
+| `r` | Load the view again, and update the cache |
 | `h` | Show or hide the header, the progress bar, and the status bar |
 | `?` | Show the help |
 | `q` | Quit |

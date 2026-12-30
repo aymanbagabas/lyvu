@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::lrc::Lyrics;
@@ -30,7 +31,7 @@ pub struct Track {
 }
 
 /// A block of text in the song or artist view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Block {
     Heading(String),
     Field(&'static str, String),
@@ -39,6 +40,55 @@ pub enum Block {
 }
 
 pub type Doc = Vec<Block>;
+
+/// The field names, so that a cached document gets the same names.
+const FIELDS: [&str; 16] = [
+    "Artist", "Album", "Released", "Length", "Lyricist", "Composer", "Writer", "Producer", "Genre",
+    "Label", "Type", "Born", "Formed", "Died", "Ended", "From",
+];
+
+/// A [`Block`] as the cache keeps it, with an owned field name.
+#[derive(Deserialize)]
+enum CachedBlock {
+    Heading(String),
+    Field(String, String),
+    Text(String),
+    Source(String),
+}
+
+impl<'de> Deserialize<'de> for Block {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match CachedBlock::deserialize(d)? {
+            CachedBlock::Heading(t) => Block::Heading(t),
+            CachedBlock::Field(name, value) => {
+                let name = FIELDS
+                    .iter()
+                    .find(|f| **f == name)
+                    .copied()
+                    // A name from a newer version of Lyvu. It is small and rare.
+                    .unwrap_or_else(|| Box::leak(name.into_boxed_str()));
+                Block::Field(name, value)
+            }
+            CachedBlock::Text(t) => Block::Text(t),
+            CachedBlock::Source(u) => Block::Source(u),
+        })
+    }
+}
+
+/// The note in a song document when Wikipedia failed.
+const STORY_FAILED: &str = "The story did not load. Press r to try again.";
+
+/// Tells if a source failed while the document was made, so that the
+/// document must not go in the cache.
+pub fn is_partial(doc: &Doc) -> bool {
+    doc.iter()
+        .any(|b| matches!(b, Block::Text(t) if t == STORY_FAILED))
+}
+
+/// Tells if a document has facts, and not only a "not found" message.
+pub fn has_facts(doc: &Doc) -> bool {
+    doc.iter().any(|b| matches!(b, Block::Field(..)))
+}
 type Result<T> = std::result::Result<T, String>;
 
 fn agent() -> &'static ureq::Agent {
@@ -279,9 +329,7 @@ pub fn song(track: &Track) -> Result<Doc> {
             doc.push(Block::Text(story));
             doc.push(Block::Source(url));
         }
-        Some(Err(_)) => doc.push(Block::Text(
-            "The story did not load. Press r to try again.".into(),
-        )),
+        Some(Err(_)) => doc.push(Block::Text(STORY_FAILED.into())),
         _ => doc.push(Block::Text(
             "No story is known for this song. Wikipedia has no article for it.".into(),
         )),
@@ -595,9 +643,36 @@ impl Extra {
     }
 }
 
-/// Adds the MusicBrainz details to a song document. Returns `None` when
-/// MusicBrainz adds nothing.
-pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
+/// The result of a MusicBrainz lookup.
+pub struct More {
+    /// The document with the MusicBrainz details. It is `None` when
+    /// MusicBrainz adds nothing.
+    pub doc: Option<Doc>,
+    /// `false` when a lookup failed and the document can get more details.
+    pub complete: bool,
+}
+
+impl Default for More {
+    /// MusicBrainz answered, and adds nothing.
+    fn default() -> Self {
+        More {
+            doc: None,
+            complete: true,
+        }
+    }
+}
+
+/// Keeps the value of a lookup. A failed lookup does not drop what already
+/// loaded, but makes the result incomplete.
+fn keep<T>(r: Result<Option<T>>, complete: &mut bool) -> Option<T> {
+    r.unwrap_or_else(|_| {
+        *complete = false;
+        None
+    })
+}
+
+/// Adds the MusicBrainz details to a song document.
+pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
     let mut doc = doc.unwrap_or_default();
     let has = |label: &str| has_field(&doc, label);
     let has_story = has_heading(&doc, STORY);
@@ -640,7 +715,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
                 .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
         });
     let Some(rec) = rec else {
-        return Ok(None);
+        return Ok(More::default());
     };
 
     let id = text(&rec["id"]);
@@ -672,10 +747,12 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
         .flatten()
         .find(|r| r["type"] == "performance")
         .map(|r| text(&r["work"]["id"]));
-    // A busy source must not drop what already loaded.
+    let mut complete = true;
     let work = work
-        .and_then(|w| musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]).ok())
-        .flatten()
+        .and_then(|w| {
+            let r = musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]);
+            keep(r, &mut complete)
+        })
         .unwrap_or_default();
     let people = |kind: &str| {
         let mut names: Vec<String> = [&full["relations"], &work["relations"]]
@@ -699,17 +776,16 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
     extra.field("Producer", producer);
     extra.field("Genre", genres(&full["genres"]));
     if !has_story {
-        extra.story = wikidata_link(&work["relations"])
-            .and_then(|q| story_of(&q).ok())
-            .flatten();
+        extra.story =
+            wikidata_link(&work["relations"]).and_then(|q| keep(story_of(&q), &mut complete));
     }
 
-    Ok(fill(&mut doc, extra, STORY).then_some(doc))
+    let doc = fill(&mut doc, extra, STORY).then_some(doc);
+    Ok(More { doc, complete })
 }
 
-/// Adds the MusicBrainz details to an artist document. Returns `None` when
-/// MusicBrainz adds nothing.
-pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
+/// Adds the MusicBrainz details to an artist document.
+pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<More> {
     let mut doc = doc.unwrap_or_default();
     let person = doc
         .iter()
@@ -736,7 +812,7 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
             });
             match hit {
                 Some(hit) => text(&hit["id"]),
-                None => return Ok(None),
+                None => return Ok(More::default()),
             }
         }
     };
@@ -746,9 +822,10 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
     )?
     .unwrap_or_default();
     if a.is_null() {
-        return Ok(None);
+        return Ok(More::default());
     }
 
+    let mut complete = true;
     let person = person || a["type"] == "Person";
     let mut extra = Extra {
         source: format!("https://musicbrainz.org/artist/{id}"),
@@ -795,12 +872,12 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
         })
         .collect();
     if !has_heading(&doc, BIOGRAPHY) {
-        extra.story = wikidata_link(&a["relations"])
-            .and_then(|q| story_of(&q).ok())
-            .flatten();
+        extra.story =
+            wikidata_link(&a["relations"]).and_then(|q| keep(story_of(&q), &mut complete));
     }
 
-    Ok(fill(&mut doc, extra, BIOGRAPHY).then_some(doc))
+    let doc = fill(&mut doc, extra, BIOGRAPHY).then_some(doc);
+    Ok(More { doc, complete })
 }
 
 const STORY: &str = "The story";
@@ -1204,6 +1281,18 @@ mod tests {
             doc.last(),
             Some(&Block::Source("https://musicbrainz.org/artist/1".into()))
         );
+    }
+
+    #[test]
+    fn reads_a_cached_document() {
+        let doc = vec![
+            Block::Text("British rock band".into()),
+            Block::Field("Genre", "rock".into()),
+            Block::Field("Mood", "calm".into()),
+            Block::Source("https://x".into()),
+        ];
+        let json = serde_json::to_string(&doc).unwrap();
+        assert_eq!(serde_json::from_str::<Doc>(&json).unwrap(), doc);
     }
 
     #[test]

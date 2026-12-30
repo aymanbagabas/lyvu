@@ -1,0 +1,208 @@
+//! A disk cache for lyrics, song, and artist details.
+//!
+//! Each entry is a JSON file in the user cache directory. Only results that
+//! were found go in the cache. An entry does not expire: `r` loads it again.
+//! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
+//! the cache does not grow without limit.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::net::Track;
+
+/// Change this when the format of a cached type changes. Entries of other
+/// versions are not read, and are removed when they are unused for long.
+const VERSION: &str = "v1";
+
+/// The time after which an unused entry is removed.
+const UNUSED: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+#[derive(Serialize, Deserialize)]
+struct Entry<T> {
+    /// The full key, to detect two keys with the same hash.
+    key: String,
+    /// `false` when a source failed, and the entry can get more details.
+    complete: bool,
+    value: T,
+}
+
+/// A cached value, and whether it has all the details.
+pub struct Cached<T> {
+    pub value: T,
+    pub complete: bool,
+}
+
+/// Writes the entries of one load. A load that the user replaced, with `r`
+/// or a new track, writes nothing, so that it cannot overwrite newer data.
+pub struct Writer {
+    kind: &'static str,
+    key: String,
+    generation: u64,
+    current: Arc<AtomicU64>,
+}
+
+impl Writer {
+    /// `current` holds the generation of the newest load.
+    pub fn new(kind: &'static str, key: String, generation: u64, current: Arc<AtomicU64>) -> Self {
+        Writer {
+            kind,
+            key,
+            generation,
+            current,
+        }
+    }
+
+    pub fn load<T: DeserializeOwned>(&self) -> Option<Cached<T>> {
+        load(self.kind, &self.key)
+    }
+
+    pub fn store<T: Serialize>(&self, value: &T, complete: bool) {
+        if self.current.load(Ordering::Relaxed) == self.generation {
+            store(self.kind, &self.key, value, complete);
+        }
+    }
+}
+
+/// The key of a track: its artist, title, album, and length in seconds.
+pub fn track_key(track: &Track) -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        track.artist.to_lowercase(),
+        track.title.to_lowercase(),
+        track.album.as_deref().unwrap_or_default().to_lowercase(),
+        track.duration.map_or(0, |d| d.as_secs()),
+    )
+}
+
+fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<Cached<T>> {
+    let path = path(kind, key)?;
+    let entry: Entry<T> = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+    if entry.key != key {
+        return None;
+    }
+    // The time of the file tells when the entry was used last.
+    if let Ok(file) = fs::File::options().append(true).open(&path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Some(Cached {
+        value: entry.value,
+        complete: entry.complete,
+    })
+}
+
+/// Writes an entry. A cache that cannot be written is not an error.
+fn store<T: Serialize>(kind: &str, key: &str, value: &T, complete: bool) {
+    let Some(path) = path(kind, key) else {
+        return;
+    };
+    let entry = Entry {
+        key: key.to_owned(),
+        complete,
+        value,
+    };
+    let Ok(json) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    // Write a new file, then move it, so that a reader never sees a part.
+    // Each write has its own file, because two threads can write one key.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let _ = path
+        .parent()
+        .map(fs::create_dir_all)
+        .transpose()
+        .and_then(|_| fs::write(&tmp, json))
+        .and_then(|_| fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        });
+}
+
+/// Removes the entries that were not used for [`UNUSED`].
+pub fn prune() {
+    if let Some(dir) = root() {
+        prune_dir(&dir, SystemTime::now() - UNUSED);
+    }
+}
+
+fn prune_dir(dir: &Path, before: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            prune_dir(&path, before);
+            // Fails when the directory is not empty.
+            let _ = fs::remove_dir(&path);
+        } else if meta.modified().is_ok_and(|t| t < before) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn path(kind: &str, key: &str) -> Option<PathBuf> {
+    Some(
+        root()?
+            .join(VERSION)
+            .join(kind)
+            .join(format!("{:016x}.json", fnv1a(key))),
+    )
+}
+
+/// The cache directory of Lyvu.
+fn root() -> Option<PathBuf> {
+    let env = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from(env("HOME")?).join("Library/Caches")
+    } else if cfg!(windows) {
+        PathBuf::from(env("LOCALAPPDATA")?)
+    } else {
+        env("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| Some(PathBuf::from(env("HOME")?).join(".cache")))?
+    };
+    Some(base.join("lyvu"))
+}
+
+/// A hash that stays the same across Rust versions, unlike `DefaultHasher`.
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prunes_only_unused_entries() {
+        let dir = std::env::temp_dir().join(format!("lyvu-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (old, new) = (dir.join("v0/song/old.json"), dir.join("v1/song/new.json"));
+        for file in [&old, &new] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "{}").unwrap();
+        }
+        let now = SystemTime::now();
+        let file = fs::File::options().append(true).open(&old).unwrap();
+        file.set_modified(now - UNUSED - Duration::from_secs(60))
+            .unwrap();
+
+        prune_dir(&dir, now - UNUSED);
+        assert!(!dir.join("v0").exists());
+        assert!(new.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

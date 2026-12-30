@@ -14,6 +14,7 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
 | `src/net.rs` | Web lookups: lyrics from LRCLIB, and song and artist details from Wikidata, Wikipedia, and MusicBrainz. |
+| `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files. |
 
 - [nowplaying](https://github.com/aymanbagabas/nowplaying) (`nowplaying-rs`,
   lib name `nowplaying`) detects and controls the players. Lyvu polls its
@@ -90,6 +91,27 @@ Lyvu sends playback commands to real players.
   `hasWordSync`. `net::lyrics` prefers word times, then line times, then
   plain lyrics, and accepts a search result only when its length is within
   2 seconds of the track.
+
+## Cache
+
+- Cache only results that were found. Never cache "not found" or a failure.
+  A song document with `net::is_partial` (Wikipedia failed) is not cached,
+  and nothing is cached when Wikidata failed.
+- An entry does not expire. `r` sets `State::refresh`, and the next load
+  skips the cache and writes each new result over the old entry.
+- `cache::prune` runs when Lyvu starts. It removes entries whose file time
+  is older than 90 days. `cache::load` updates the file time, so the time
+  tells when the entry was used last.
+- A song or artist entry is incomplete when MusicBrainz, or a lookup in
+  `net::song_more` or `net::artist_more`, failed (`net::More::complete`). A
+  view from an incomplete entry shows at once, then tries MusicBrainz again,
+  and marks the entry complete when all lookups answer.
+- Workers write through `cache::Writer`. It drops the writes of a load that
+  `r` or a new track replaced, so an old worker cannot overwrite newer data.
+- The worker threads read and write the cache. The UI thread never waits
+  for the disk.
+- Change `cache::VERSION` when the JSON format of `Lyrics` or `Block`
+  changes. The old entries are then not read, and `prune` removes them.
 
 ## Interface
 

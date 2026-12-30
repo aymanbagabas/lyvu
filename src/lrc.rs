@@ -6,18 +6,18 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// One word of a line, with the time that it is sung. The text keeps the
 /// space after the word, so the words of a line join to its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Word {
     pub time: Duration,
     pub text: String,
 }
 
 /// One line of lyrics. A synced line has a start time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub time: Option<Duration>,
     pub text: String,
@@ -26,7 +26,7 @@ pub struct Line {
     pub words: Vec<Word>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<Line>,
     /// Every line has a start time, sorted from first to last.
