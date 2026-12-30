@@ -24,12 +24,14 @@ use crate::lrc::Lyrics;
 use crate::net::{Doc, Track};
 
 const USAGE: &str = "\
-Usage: lyvu [--player NAME]
+Usage: lyvu [--player NAME] [--list]
 
 Show the lyrics, the story, and the artist of the song that plays now.
 
 Options:
   -p, --player NAME  Follow the player whose identifier contains NAME
+  -l, --list         List the players, with * at the current one, or
+                     only the players that match --player
   -h, --help         Show this help
   -V, --version      Show the version";
 
@@ -848,6 +850,7 @@ impl App {
 
 fn main() {
     let mut pinned = None;
+    let mut list = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -857,10 +860,15 @@ fn main() {
                 Some(name) => pinned = Some(name),
                 None => fail("--player needs a NAME"),
             },
+            "-l" | "--list" => list = true,
             other => fail(&format!("unknown argument {other:?}\n\n{USAGE}")),
         }
     }
     let client = Client::new().unwrap_or_else(|e| fail(&format!("cannot reach the players: {e}")));
+    if list {
+        return list_players(&client, pinned.as_deref())
+            .unwrap_or_else(|e| fail(&format!("cannot list the players: {e}")));
+    }
     let watch = client
         .watch()
         .unwrap_or_else(|e| fail(&format!("cannot watch the players: {e}")));
@@ -868,6 +876,42 @@ fn main() {
     if let Err(err) = run(client, watch, pinned) {
         fail(&err.to_string());
     }
+}
+
+/// Prints each player with its state and track, as `now list` does. A
+/// `pinned` name keeps only the players that `--player` can follow.
+fn list_players(client: &Client, pinned: Option<&str>) -> nowplaying::Result<()> {
+    let current = client.current()?.map(|p| p.id().to_owned());
+    let pinned = pinned.map(str::to_lowercase);
+    for p in client.players()? {
+        if pinned
+            .as_ref()
+            .is_some_and(|q| !p.id().to_lowercase().contains(q))
+        {
+            continue;
+        }
+        let mark = if current.as_deref() == Some(p.id()) {
+            '*'
+        } else {
+            ' '
+        };
+        // One player that does not answer must not hide the others.
+        let (playback, track) = match p.status() {
+            Ok(status) => {
+                let m = status.metadata;
+                let track = [m.artist, m.title]
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" - ");
+                (status.playback.to_string(), track)
+            }
+            Err(_) => ("unknown".to_owned(), String::new()),
+        };
+        println!("{mark} {:<40} {playback:<8} {track}", p.id());
+    }
+    Ok(())
 }
 
 /// Writes an offset such as `+0.25s`.

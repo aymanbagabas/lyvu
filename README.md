@@ -42,8 +42,13 @@ position. Lyvu adds a progress bar and playback buttons.
 
 ```sh
 cargo run --release
+cargo run --release -- --list             # list the players
 cargo run --release -- --player spotify   # follow one player
 ```
+
+`--player` follows the first player whose identifier contains the name, in
+any case. `--list` shows the identifiers, and marks the current player with
+`*`. With `--player`, it shows only the players that match the name.
 
 ## Keys
 
