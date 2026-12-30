@@ -196,7 +196,7 @@ fn button<S: TextSurface>(
 /// position. The left side has the playback buttons and the time.
 fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: &str) {
     let right = format!("{}{:>10}", state.view.name(), pos);
-    let rx = w.saturating_sub(s.str_width(&right));
+    let mut rx = w.saturating_sub(s.str_width(&right));
     button(
         state,
         s,
@@ -211,6 +211,12 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
         &format!("{pos:>10}"),
         Style::new(),
     );
+    // The lyrics timing offset goes just before the view name.
+    if state.offset_ms != 0 {
+        let offset = offset_label(state.offset_ms);
+        rx = rx.saturating_sub(s.str_width(&offset) + 2);
+        s.set_str((rx, y), &offset, Style::new());
+    }
 
     let Some(status) = state.status.clone() else {
         return;
@@ -232,7 +238,7 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
     let mut x = 0;
     x = button(state, s, x, y, "<<", dim(caps.previous), Action::Previous) + 1;
     x = button(state, s, x, y, toggle, dim(can_toggle), Action::Toggle) + 1;
-    x = button(state, s, x, y, ">>", dim(caps.next), Action::Next) + 1;
+    x = button(state, s, x, y, ">>", dim(caps.next), Action::Next) + 2;
     let time = match (state.shown_position(), status.metadata.duration) {
         (Some(p), Some(d)) => format!("{} / {}", clock(p), clock(d)),
         (Some(p), None) => clock(p),
@@ -245,9 +251,6 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
     x = s.set_str((x, y), &time, Style::new()).x;
 
     let mut extra = Vec::new();
-    if state.offset_ms != 0 {
-        extra.push((format!("sync {}", offset_label(state.offset_ms)), None));
-    }
     if state.view == View::Lyrics && !state.follow {
         extra.push(("follow".to_owned(), Some(Action::Follow)));
     }
@@ -282,14 +285,9 @@ fn progress<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16) {
         (p.as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0)
     });
     let head = (fraction * (w - 1) as f64).round() as u16;
-    let hot = target(state, 0, y, w, Action::Progress { x: 0, width: w });
-    let played = if hot || state.scrub.is_some() {
-        Style::new().bold()
-    } else {
-        Style::new()
-    };
-    s.set_str((0, y), &"─".repeat(head as usize), played);
-    s.set_str((head, y), "╼", played);
+    target(state, 0, y, w, Action::Progress { x: 0, width: w });
+    s.set_str((0, y), &"─".repeat(head as usize), Style::new());
+    s.set_str((head, y), "╼", Style::new());
     let rest = (w - head - 1) as usize;
     s.set_str((head + 1, y), &"╌".repeat(rest), Style::new().faint());
 }

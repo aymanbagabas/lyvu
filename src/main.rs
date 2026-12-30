@@ -721,7 +721,7 @@ fn main() {
 pub fn offset_label(ms: i64) -> String {
     format!(
         "{}{:.2}s",
-        if ms < 0 { "−" } else { "+" },
+        if ms < 0 { "-" } else { "+" },
         ms.abs() as f64 / 1000.0
     )
 }
