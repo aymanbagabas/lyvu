@@ -15,7 +15,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nowplaying::{Artwork, Client, Event as PlayerEvent, PlaybackStatus, Player, Status, Watch};
+use nowplaying::{
+    Artwork, Client, Event as PlayerEvent, PlaybackStatus, Player, Repeat, Status, Watch,
+};
 use uncurses::ansi::winop::REQUEST_WINDOW_PIXEL_SIZE;
 use uncurses::buffer::Bounded;
 use uncurses::event::{Event, Key, MouseButton};
@@ -47,10 +49,12 @@ pub const KEYS: &[(&str, &str)] = &[
     ("f", "Follow the sung line again"),
     ("Space", "Play or pause"),
     ("[ ]", "Previous or next track"),
+    ("s", "Turn shuffle on or off"),
+    ("r", "Repeat: off, the list, or the track"),
     ("← →", "Seek 5 seconds"),
     ("+ -", "Show the lyrics sooner or later"),
     ("p", "Follow the next player"),
-    ("r", "Load the view again, and update the cache"),
+    ("R", "Load the view again, and update the cache"),
     ("h", "Show or hide the header and the bars"),
     ("?", "Show or hide this help"),
     ("q", "Quit"),
@@ -159,7 +163,7 @@ pub struct Photo {
     /// The photo is to load when the artist view shows.
     wanted: bool,
     /// The generation of the photo loads. It changes only with the artist
-    /// and with `r`, so a load in flight stays good for the next track of
+    /// and with `R`, so a load in flight stays good for the next track of
     /// the same artist.
     live: Arc<AtomicU64>,
 }
@@ -217,7 +221,7 @@ pub struct State {
     pub scrub: Option<Duration>,
     /// How much sooner the lyrics show, in milliseconds.
     pub offset_ms: i64,
-    /// Set by `r`: the next load skips the cache.
+    /// Set by `R`: the next load skips the cache.
     refresh: bool,
     pub graphics: images::Graphics,
     pub art: Option<images::Art>,
@@ -390,7 +394,7 @@ impl State {
             return;
         };
         let generation = self.generation;
-        // After `r`, skip the cache and replace its entries.
+        // After `R`, skip the cache and replace its entries.
         let refresh = std::mem::take(&mut self.refresh);
         let key = cache::track_key(&track);
         let writer = |kind| cache::Writer::new(kind, key.clone(), generation, self.live.clone());
@@ -819,6 +823,40 @@ impl App {
         }
     }
 
+    /// Turns shuffle on or off, from the known state.
+    fn shuffle(&mut self) {
+        let Some(status) = &self.state.status else {
+            return self.state.say("No player to control.");
+        };
+        if !status.capabilities.shuffle {
+            return self.state.say("This player cannot shuffle.");
+        }
+        let on = status.shuffle != Some(true);
+        let name = if on {
+            "turn shuffle on"
+        } else {
+            "turn shuffle off"
+        };
+        self.command(name, true, |p| p.set_shuffle(on));
+    }
+
+    /// Goes to the next repeat mode, from the known state: off, the list,
+    /// then the track.
+    fn repeat(&mut self) {
+        let Some(status) = &self.state.status else {
+            return self.state.say("No player to control.");
+        };
+        if !status.capabilities.repeat {
+            return self.state.say("This player cannot repeat.");
+        }
+        let (mode, name) = match status.repeat {
+            Some(Repeat::List) => (Repeat::Track, "repeat the track"),
+            Some(Repeat::Track) => (Repeat::Off, "turn repeat off"),
+            _ => (Repeat::List, "repeat the list"),
+        };
+        self.command(name, true, |p| p.set_repeat(mode));
+    }
+
     fn seek(&mut self, to: Duration) {
         if self
             .state
@@ -1024,7 +1062,7 @@ impl App {
             s.bars = !s.bars;
         } else if key.matches("?") {
             s.help = true;
-        } else if key.matches("r") {
+        } else if key.matches("R") {
             s.reload();
         } else if key.matches("p") {
             self.next_player();
@@ -1034,6 +1072,10 @@ impl App {
             self.command("go to the next track", false, Player::next);
         } else if key.matches("[") {
             self.command("go to the previous track", false, Player::previous);
+        } else if key.matches("s") {
+            self.shuffle();
+        } else if key.matches("r") {
+            self.repeat();
         } else if key.matches_any(["+", "="]) {
             self.nudge(true);
         } else if key.matches("-") {

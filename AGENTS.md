@@ -98,7 +98,7 @@ Lyvu sends playback commands to real players.
 - Cache only results that were found. Never cache "not found" or a failure.
   A song document with `net::is_partial` (Wikipedia failed) is not cached,
   and nothing is cached when Wikidata failed.
-- An entry does not expire. `r` sets `State::refresh`, and the next load
+- An entry does not expire. `R` sets `State::refresh`, and the next load
   skips the cache and writes each new result over the old entry.
 - `cache::prune` runs when Lyvu starts. It removes entries whose file time
   is older than 90 days. `cache::load` updates the file time, so the time
@@ -108,7 +108,7 @@ Lyvu sends playback commands to real players.
   view from an incomplete entry shows at once, then tries MusicBrainz again,
   and marks the entry complete when all lookups answer.
 - Workers write through `cache::Writer`. It drops the writes of a load that
-  `r` or a new track replaced, so an old worker cannot overwrite newer data.
+  `R` or a new track replaced, so an old worker cannot overwrite newer data.
 - The worker threads read and write the cache. The UI thread never waits
   for the disk.
 - Change `cache::VERSION` when the JSON format of `Lyrics` or `Block`

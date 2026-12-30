@@ -47,7 +47,7 @@ playback buttons.
   that it finds in the user cache directory (`~/Library/Caches/lyvu` on
   macOS, `$XDG_CACHE_HOME/lyvu` or `~/.cache/lyvu` on Linux, and
   `%LOCALAPPDATA%\lyvu` on Windows). A cached song loads with no requests.
-  Press `r` to load the view and its images again, and replace their cache
+  Press `R` to load the view and its images again, and replace their cache
   entries. Lyvu removes entries that it did not use for 90 days.
 
 ## Run
@@ -71,10 +71,12 @@ any case. `--list` shows the identifiers, and marks the current player with
 | `u` `d`, `Page Up` `Page Down` | Scroll a page up or down |
 | `f` | Follow the sung line again after a scroll |
 | `Space`, `[` `]` | Play or pause, previous or next track |
+| `s` | Turn shuffle on or off |
+| `r` | Repeat: off, the list, or the track |
 | `←` `→` | Seek 5 seconds |
 | `+` `-` | Show the lyrics sooner or later, in steps of 0.25 seconds |
 | `p` | Follow the next player |
-| `r` | Load the view again, and update the cache |
+| `R` | Load the view again, and update the cache |
 | `h` | Show or hide the header, the progress bar, and the status bar |
 | `?` | Show the help |
 | `q` | Quit |

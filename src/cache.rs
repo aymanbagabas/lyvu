@@ -2,7 +2,7 @@
 //!
 //! Each entry is a JSON file in the user cache directory. An image entry
 //! is the image file as it was downloaded. Only results that
-//! were found go in the cache. An entry does not expire: `r` loads it again.
+//! were found go in the cache. An entry does not expire: `R` loads it again.
 //! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
 //! the cache does not grow without limit.
 
@@ -39,7 +39,7 @@ pub struct Cached<T> {
     pub complete: bool,
 }
 
-/// Writes the entries of one load. A load that the user replaced, with `r`
+/// Writes the entries of one load. A load that the user replaced, with `R`
 /// or a new track, writes nothing, so that it cannot overwrite newer data.
 pub struct Writer {
     kind: &'static str,

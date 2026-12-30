@@ -705,7 +705,7 @@ dependencies = [
 [[package]]
 name = "nowplaying-rs"
 version = "0.1.1"
-source = "git+https://github.com/aymanbagabas/nowplaying?tag=v0.1.1#23317206c4d7f3243f06984acb8f26c0257d271d"
+source = "git+https://github.com/aymanbagabas/nowplaying?rev=40a848de95a1faef0edd2748d3ee7ef732e659d0#40a848de95a1faef0edd2748d3ee7ef732e659d0"
 dependencies = [
  "base64",
  "libc",
