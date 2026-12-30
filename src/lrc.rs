@@ -32,6 +32,8 @@ pub struct Lyrics {
     /// Every line has a start time, sorted from first to last.
     pub synced: bool,
     pub source: String,
+    /// The web page of the source.
+    pub link: Option<String>,
 }
 
 impl Lyrics {
@@ -48,6 +50,7 @@ impl Lyrics {
             lines,
             synced: false,
             source,
+            link: None,
         }
     }
 
@@ -107,6 +110,7 @@ impl Lyrics {
             lines,
             synced: true,
             source,
+            link: None,
         })
     }
 

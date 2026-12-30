@@ -131,6 +131,14 @@ pub fn lyrics(track: &Track) -> Result<Option<Lyrics>> {
 }
 
 fn from_lrclib(rec: &Value) -> Option<Lyrics> {
+    let mut l = lrclib_lyrics(rec)?;
+    l.link = rec["id"]
+        .as_u64()
+        .map(|id| format!("https://lrclib.net/tracks/{id}"));
+    Some(l)
+}
+
+fn lrclib_lyrics(rec: &Value) -> Option<Lyrics> {
     let source = match rec["id"].as_u64() {
         Some(id) => format!("LRCLIB #{id}"),
         None => "LRCLIB".to_owned(),

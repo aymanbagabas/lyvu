@@ -44,6 +44,9 @@ struct Row {
     /// The number of characters at the start, not counting whitespace, to
     /// draw bold: the words of the line that are sung. The rest is faint.
     sung: Option<usize>,
+    /// The width of plain text at the start, before the text that the
+    /// action belongs to.
+    lead: u16,
 }
 
 impl Row {
@@ -54,6 +57,7 @@ impl Row {
             indent: 0,
             action: None,
             sung: None,
+            lead: 0,
         }
     }
 }
@@ -122,7 +126,7 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
             // A lyrics line acts on the whole row; a link on its text.
             let (tx, tw) = match action {
                 Action::Line(_) => (0, w),
-                _ => (x, s.str_width(&text)),
+                _ => (x + row.lead, s.str_width(&text).saturating_sub(row.lead)),
             };
             hot = target(state, tx, y, tw, action.clone());
             if hot {
@@ -134,6 +138,11 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
                 let (done, rest) = split_after(&text, n);
                 let x = s.set_str((x, y), done, style.bold()).x;
                 s.set_str((x, y), rest, style.faint());
+            }
+            _ if row.lead > 0 => {
+                let (lead, rest) = text.split_at(text.len().min(row.lead as usize));
+                let x = s.set_str((x, y), lead, row.style).x;
+                s.set_str((x, y), rest, style);
             }
             _ => {
                 s.set_str((x, y), &text, style);
@@ -346,10 +355,13 @@ fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>)
         }
     }
     rows.push(Row::new("", Style::new()));
-    rows.push(Row::new(
-        format!("-- Lyrics from {}", lyrics.source),
-        Style::new().faint(),
-    ));
+    let lead = "-- Lyrics from ";
+    let mut row = Row::new(format!("{lead}{}", lyrics.source), Style::new().faint());
+    if let Some(link) = &lyrics.link {
+        row.action = Some(Action::Open(link.clone()));
+        row.lead = s.str_width(lead);
+    }
+    rows.push(row);
     sung
 }
 
