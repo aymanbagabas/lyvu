@@ -34,10 +34,6 @@ pub struct Lyrics {
     pub source: String,
     /// The web page of the source.
     pub link: Option<String>,
-    /// The title and the artist that the source gives to the lyrics.
-    /// Older cache entries do not have them.
-    #[serde(default)]
-    pub track: Option<(String, String)>,
 }
 
 impl Lyrics {
@@ -55,7 +51,6 @@ impl Lyrics {
             synced: false,
             source,
             link: None,
-            track: None,
         }
     }
 
@@ -116,7 +111,6 @@ impl Lyrics {
             synced: true,
             source,
             link: None,
-            track: None,
         })
     }
 

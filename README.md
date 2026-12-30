@@ -31,9 +31,7 @@ playback buttons.
   [Wikipedia](https://en.wikipedia.org) for the story of the song and the
   biography of the artist. [MusicBrainz](https://musicbrainz.org) then adds
   more credits, genres, and the roles of band members in the background. It
-  is often busy, so the view shows first and does not wait for it. When
-  the names of the player find no song or no artist, Lyvu looks one more
-  time with the title and the artist of the lyrics from LRCLIB.
+  is often busy, so the view shows first and does not wait for it.
 - **Artwork:** the album artwork shows at the left of the header in the
   lyrics view, and large at the top of the song view. Click the header
   artwork to show it over the screen; a click, `Esc`, or `q` closes it.
