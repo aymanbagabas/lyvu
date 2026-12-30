@@ -187,6 +187,8 @@ fn from_lrclib(rec: &Value) -> Option<Lyrics> {
     l.link = rec["id"]
         .as_u64()
         .map(|id| format!("https://lrclib.net/tracks/{id}"));
+    let (title, artist) = (text(&rec["trackName"]), text(&rec["artistName"]));
+    l.track = (!title.is_empty() && !artist.is_empty()).then_some((title, artist));
     Some(l)
 }
 
@@ -1241,7 +1243,7 @@ fn dedup(mut v: Vec<String>) -> Vec<String> {
 
 /// Compares names without case, spaces, and punctuation, so that
 /// `Don’t Stop Me Now` is the same as `Don't stop me now`.
-fn same(a: &str, b: &str) -> bool {
+pub fn same(a: &str, b: &str) -> bool {
     let key = |s: &str| {
         s.chars()
             .filter(|c| c.is_alphanumeric())

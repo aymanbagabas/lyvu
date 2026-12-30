@@ -150,8 +150,24 @@ enum Fetched {
     SongMore(Doc),
     /// The artist document with the gaps filled from MusicBrainz.
     ArtistMore(Doc),
+    /// All the sources of the song answered.
+    SongDone,
+    /// All the sources of the artist answered.
+    ArtistDone,
     Art(Result<Option<images::Art>, String>),
     Photo(Result<Option<images::Art>, String>),
+}
+
+/// The names that the song or the artist view looks up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lookup {
+    /// The names of the player, while the sources look.
+    Player,
+    /// The names of the player, after all the sources answered.
+    PlayerDone,
+    /// The names that the lyrics gave, kept because `R` can load the
+    /// lyrics again before the lookup starts.
+    Lyrics(Track),
 }
 
 /// The photo of the artist. It stays while the tracks have the same artist.
@@ -204,6 +220,12 @@ pub struct State {
     /// The generation, for the cache writes of the worker threads.
     live: Arc<AtomicU64>,
     pub lyrics: Load<Option<Lyrics>>,
+    /// The names that the song and the artist views look up.
+    song_by: Lookup,
+    artist_by: Lookup,
+    /// Set by `R` until the track changes, so that a second lookup with
+    /// the names of the lyrics also skips the cache.
+    reloaded: bool,
     pub song: Load<Doc>,
     pub artist: Load<Option<Doc>>,
     pub view: View,
@@ -249,6 +271,9 @@ impl State {
             generation: 0,
             live: Arc::new(AtomicU64::new(0)),
             lyrics: Load::Idle,
+            song_by: Lookup::Player,
+            artist_by: Lookup::Player,
+            reloaded: false,
             song: Load::Idle,
             artist: Load::Idle,
             view: View::Lyrics,
@@ -373,6 +398,9 @@ impl State {
                 self.next_generation();
                 self.refresh = false;
                 self.lyrics = Load::Idle;
+                self.song_by = Lookup::Player;
+                self.artist_by = Lookup::Player;
+                self.reloaded = false;
                 self.song = Load::Idle;
                 self.artist = Load::Idle;
                 self.scroll = [0; 3];
@@ -390,6 +418,7 @@ impl State {
 
     /// Starts to load the lyrics, and the details of the visible view.
     fn load(&mut self) {
+        self.retry_with_lyrics();
         let Some(track) = self.track.clone() else {
             return;
         };
@@ -430,6 +459,14 @@ impl State {
                 Fetched::Lyrics(r)
             });
         }
+        // The song goes in the cache under the names of the player, also
+        // when the names of the lyrics found it.
+        let names = |by: &Lookup| match by {
+            Lookup::Lyrics(t) => t.clone(),
+            _ => track.clone(),
+        };
+        let song_find = names(&self.song_by);
+        let find = names(&self.artist_by);
         // Song and artist: the cache, or Wikidata, shows first. Then
         // MusicBrainz, which is slow, fills the gaps. Only a document from
         // sources that all answered goes in the cache. An entry without the
@@ -438,7 +475,7 @@ impl State {
             View::Song if matches!(self.song, Load::Idle) => {
                 self.song = Load::Loading;
                 let cache = writer("song");
-                spawn_each(&self.tx, generation, move |send| {
+                spawn_each(&self.tx, generation, Fetched::SongDone, move |send| {
                     let (doc, ok) = match cache.load::<Doc>().filter(|_| !refresh) {
                         Some(hit) if hit.complete => return send(Fetched::Song(Ok(hit.value))),
                         Some(hit) => {
@@ -446,7 +483,7 @@ impl State {
                             (Some(hit.value), true)
                         }
                         None => {
-                            let r = net::song(&track);
+                            let r = net::song(&song_find);
                             let ok = r.as_ref().is_ok_and(|d| !net::is_partial(d));
                             let doc = r.as_ref().ok().filter(|d| net::has_facts(d)).cloned();
                             if let Some(doc) = doc.as_ref().filter(|_| ok) {
@@ -458,7 +495,7 @@ impl State {
                     };
                     // When MusicBrainz fails, the view and the cache entry stay
                     // as they are.
-                    if let Ok(more) = net::song_more(&track, doc.clone()) {
+                    if let Ok(more) = net::song_more(&song_find, doc.clone()) {
                         if let Some(full) = more.doc.as_ref().or(doc.as_ref()).filter(|_| ok) {
                             cache.store(full, more.complete);
                         }
@@ -468,18 +505,21 @@ impl State {
                     }
                 });
             }
-            View::Artist if matches!(self.artist, Load::Idle) && track.artist.is_empty() => {
+            View::Artist if matches!(self.artist, Load::Idle) && find.artist.is_empty() => {
                 self.artist = Load::Ready(None);
+                if self.artist_by == Lookup::Player {
+                    self.artist_by = Lookup::PlayerDone;
+                }
             }
             View::Artist if matches!(self.artist, Load::Idle) => {
                 self.artist = Load::Loading;
                 let cache = cache::Writer::new(
                     "artist",
-                    track.artist.to_lowercase(),
+                    find.artist.to_lowercase(),
                     generation,
                     self.live.clone(),
                 );
-                spawn_each(&self.tx, generation, move |send| {
+                spawn_each(&self.tx, generation, Fetched::ArtistDone, move |send| {
                     #[derive(serde::Serialize, serde::Deserialize)]
                     struct Found {
                         /// The name that the sources know.
@@ -495,8 +535,8 @@ impl State {
                             (Some(hit.value), true)
                         }
                         None => {
-                            let first = net::first_artist(&track.artist);
-                            let mut name = track.artist.as_str();
+                            let first = net::first_artist(&find.artist);
+                            let mut name = find.artist.as_str();
                             let mut r = net::artist(name);
                             if matches!(r, Ok(None)) && first != name {
                                 name = first;
@@ -515,7 +555,7 @@ impl State {
                         }
                     };
                     let name = found.as_ref().map_or_else(
-                        || net::first_artist(&track.artist).to_owned(),
+                        || net::first_artist(&find.artist).to_owned(),
                         |f| f.name.clone(),
                     );
                     let doc = found.map(|f| f.doc);
@@ -560,7 +600,52 @@ impl State {
                 self.art = art;
                 self.expanded &= self.art.is_some();
             }
+            Fetched::SongDone if self.song_by == Lookup::Player => {
+                self.song_by = Lookup::PlayerDone;
+            }
+            Fetched::ArtistDone if self.artist_by == Lookup::Player => {
+                self.artist_by = Lookup::PlayerDone;
+            }
+            Fetched::SongDone | Fetched::ArtistDone => {}
             Fetched::Art(Err(_)) | Fetched::Photo(_) => {}
+        }
+    }
+
+    /// The title and the artist that the lyrics give, when they are not
+    /// the names of the player.
+    fn lyrics_track(&self) -> Option<Track> {
+        let (Some(track), Load::Ready(Some(lyrics))) = (&self.track, &self.lyrics) else {
+            return None;
+        };
+        let (title, artist) = lyrics.track.as_ref()?;
+        let renamed = !net::same(&net::clean_title(title), &net::clean_title(&track.title))
+            || !net::same(artist, &track.artist);
+        renamed.then(|| Track {
+            title: title.clone(),
+            artist: artist.clone(),
+            ..track.clone()
+        })
+    }
+
+    /// Looks for the song or the artist again with the names that the
+    /// lyrics give, when all the sources found nothing with the names of
+    /// the player. Players can give names that the sources do not know,
+    /// such as a video title. Each one looks again one time for each track.
+    fn retry_with_lyrics(&mut self) {
+        let Some(names) = self.lyrics_track() else {
+            return;
+        };
+        if self.song_by == Lookup::PlayerDone
+            && matches!(&self.song, Load::Ready(doc) if !net::has_facts(doc))
+        {
+            self.song_by = Lookup::Lyrics(names.clone());
+            self.song = Load::Idle;
+            self.refresh |= self.reloaded;
+        }
+        if self.artist_by == Lookup::PlayerDone && matches!(self.artist, Load::Ready(None)) {
+            self.artist_by = Lookup::Lyrics(names);
+            self.artist = Load::Idle;
+            self.refresh |= self.reloaded;
         }
     }
 
@@ -574,15 +659,27 @@ impl State {
         self.next_generation();
         self.refresh = true;
         self.art_wanted = true;
+        self.reloaded = true;
         let view = self.view;
         if view == View::Lyrics || matches!(self.lyrics, Load::Loading) {
             self.lyrics = Load::Idle;
         }
-        if view == View::Song || matches!(self.song, Load::Loading) {
+        // A lookup that did not finish loses its last messages to the new
+        // generation, so it starts again too, with the names of the player.
+        let running = |by: &Lookup, idle: bool| *by == Lookup::Player && !idle;
+        if view == View::Song
+            || matches!(self.song, Load::Loading)
+            || running(&self.song_by, matches!(self.song, Load::Idle))
+        {
             self.song = Load::Idle;
+            self.song_by = Lookup::Player;
         }
-        if view == View::Artist || matches!(self.artist, Load::Loading) {
+        if view == View::Artist
+            || matches!(self.artist, Load::Loading)
+            || running(&self.artist_by, matches!(self.artist, Load::Idle))
+        {
             self.artist = Load::Idle;
+            self.artist_by = Lookup::Player;
         }
         if view == View::Artist {
             self.photo.reload();
@@ -706,7 +803,10 @@ fn spawn(
     generation: u64,
     work: impl FnOnce() -> Fetched + Send + 'static,
 ) {
-    spawn_each(tx, generation, move |send| send(work()));
+    let tx = tx.clone();
+    thread::spawn(move || {
+        let _ = tx.send((generation, work()));
+    });
 }
 
 /// Runs work that sends more than one result, such as a first result and
@@ -714,13 +814,16 @@ fn spawn(
 fn spawn_each(
     tx: &Sender<(u64, Fetched)>,
     generation: u64,
+    done: Fetched,
     work: impl FnOnce(&dyn Fn(Fetched)) + Send + 'static,
 ) {
     let tx = tx.clone();
     thread::spawn(move || {
-        work(&|fetched| {
+        let send = |fetched| {
             let _ = tx.send((generation, fetched));
-        })
+        };
+        work(&send);
+        send(done);
     });
 }
 
@@ -1344,6 +1447,82 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::Block;
+
+    #[test]
+    fn looks_again_with_the_names_of_the_lyrics() {
+        let mut state = State::new(None, mpsc::channel().0);
+        state.track = Some(Track {
+            title: "Hotel California (Official Video)".into(),
+            artist: "EaglesVEVO".into(),
+            album: None,
+            duration: None,
+        });
+        let mut lyrics = Lyrics::plain("On a dark desert highway", "LRCLIB".into());
+        lyrics.track = Some(("Hotel California".into(), "Eagles".into()));
+        state.lyrics = Load::Ready(Some(lyrics.clone()));
+        let not_found = || Load::Ready(vec![Block::Text("Wikidata has no song.".into())]);
+        state.song = not_found();
+        state.artist = Load::Ready(None);
+
+        // MusicBrainz can still find the song with the names of the player.
+        state.retry_with_lyrics();
+        assert!(matches!(state.song, Load::Ready(_)));
+
+        // Each one looks again when all of its sources answered.
+        state.on_fetched(0, Fetched::SongDone);
+        state.retry_with_lyrics();
+        assert!(matches!(&state.song_by, Lookup::Lyrics(t) if t.artist == "Eagles"));
+        assert!(matches!(state.song, Load::Idle));
+        assert!(matches!(state.artist, Load::Ready(None)));
+        let found = state.lyrics_track().unwrap();
+        assert_eq!(
+            (found.title.as_str(), found.artist.as_str()),
+            ("Hotel California", "Eagles")
+        );
+        state.on_fetched(0, Fetched::ArtistDone);
+        state.retry_with_lyrics();
+        assert!(matches!(state.artist_by, Lookup::Lyrics(_)));
+
+        // It looks again only one time for each track.
+        state.song = not_found();
+        state.on_fetched(0, Fetched::SongDone);
+        state.retry_with_lyrics();
+        assert!(matches!(state.song, Load::Ready(_)));
+
+        // After `R`, the second look skips the cache too. The done message
+        // of the old generation does not count.
+        state.view = View::Song;
+        state.reload();
+        state.refresh = false;
+        state.song = not_found();
+        state.on_fetched(0, Fetched::SongDone);
+        state.retry_with_lyrics();
+        assert_eq!(state.song_by, Lookup::Player);
+        state.on_fetched(state.generation, Fetched::SongDone);
+        state.retry_with_lyrics();
+        assert!(state.refresh && matches!(state.song, Load::Idle));
+
+        // `R` on the lyrics keeps the names of a second look that did not
+        // start yet, but it starts a running one again from the player.
+        state.view = View::Lyrics;
+        state.song_by = Lookup::Lyrics(found.clone());
+        state.song = Load::Idle;
+        state.artist = Load::Loading;
+        state.reload();
+        assert_eq!(state.song_by, Lookup::Lyrics(found));
+        assert!(matches!(state.lyrics, Load::Idle) && state.lyrics_track().is_none());
+        assert_eq!(state.artist_by, Lookup::Player);
+        assert!(matches!(state.artist, Load::Idle));
+
+        // The same names cannot find more, so it does not look again.
+        lyrics.track = Some((
+            "hotel california (official video)".into(),
+            "eaglesvevo".into(),
+        ));
+        state.lyrics = Load::Ready(Some(lyrics));
+        assert!(state.lyrics_track().is_none());
+    }
 
     #[test]
     fn gives_the_cell_size_from_the_window_pixels() {
