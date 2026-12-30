@@ -132,6 +132,10 @@ enum Fetched {
     Lyrics(Result<Option<Lyrics>, String>),
     Song(Result<Doc, String>),
     Artist(Result<Option<Doc>, String>),
+    /// The song document with the gaps filled from MusicBrainz.
+    SongMore(Doc),
+    /// The artist document with the gaps filled from MusicBrainz.
+    ArtistMore(Doc),
 }
 
 /// Everything that the screen shows.
@@ -322,8 +326,15 @@ impl State {
         match self.view {
             View::Song if matches!(self.song, Load::Idle) => {
                 self.song = Load::Loading;
-                spawn(&self.tx, generation, move || {
-                    Fetched::Song(net::song(&track))
+                spawn_each(&self.tx, generation, move |send| {
+                    let r = net::song(&track);
+                    let doc = r.as_ref().ok().cloned();
+                    send(Fetched::Song(r));
+                    // MusicBrainz is slow, so it fills the gaps after the
+                    // view shows. When it fails, the view stays as it is.
+                    if let Ok(Some(more)) = net::song_more(&track, doc) {
+                        send(Fetched::SongMore(more));
+                    }
                 });
             }
             View::Artist if matches!(self.artist, Load::Idle) && track.artist.is_empty() => {
@@ -331,12 +342,19 @@ impl State {
             }
             View::Artist if matches!(self.artist, Load::Idle) => {
                 self.artist = Load::Loading;
-                spawn(&self.tx, generation, move || {
+                spawn_each(&self.tx, generation, move |send| {
                     let first = net::first_artist(&track.artist);
-                    Fetched::Artist(match net::artist(&track.artist) {
-                        Ok(None) if first != track.artist => net::artist(first),
-                        other => other,
-                    })
+                    let mut name = track.artist.as_str();
+                    let mut r = net::artist(name);
+                    if matches!(r, Ok(None)) && first != name {
+                        name = first;
+                        r = net::artist(name);
+                    }
+                    let doc = r.as_ref().ok().cloned().flatten();
+                    send(Fetched::Artist(r));
+                    if let Ok(Some(more)) = net::artist_more(name, doc) {
+                        send(Fetched::ArtistMore(more));
+                    }
                 });
             }
             _ => {}
@@ -354,6 +372,8 @@ impl State {
             Fetched::Lyrics(r) => self.lyrics = done(r),
             Fetched::Song(r) => self.song = done(r),
             Fetched::Artist(r) => self.artist = done(r),
+            Fetched::SongMore(doc) => self.song = Load::Ready(doc),
+            Fetched::ArtistMore(doc) => self.artist = Load::Ready(Some(doc)),
         }
     }
 
@@ -390,9 +410,21 @@ fn spawn(
     generation: u64,
     work: impl FnOnce() -> Fetched + Send + 'static,
 ) {
+    spawn_each(tx, generation, move |send| send(work()));
+}
+
+/// Runs work that sends more than one result, such as a first result and
+/// then a fuller one.
+fn spawn_each(
+    tx: &Sender<(u64, Fetched)>,
+    generation: u64,
+    work: impl FnOnce(&dyn Fn(Fetched)) + Send + 'static,
+) {
     let tx = tx.clone();
     thread::spawn(move || {
-        let _ = tx.send((generation, work()));
+        work(&|fetched| {
+            let _ = tx.send((generation, fetched));
+        })
     });
 }
 

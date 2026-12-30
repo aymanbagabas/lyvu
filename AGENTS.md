@@ -13,7 +13,7 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
-| `src/net.rs` | Web lookups: lyrics from LRCLIB, and song and artist details from MusicBrainz, Wikidata, and Wikipedia. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, and song and artist details from Wikidata, Wikipedia, and MusicBrainz. |
 
 - [nowplaying](https://github.com/aymanbagabas/nowplaying) (`nowplaying-rs`,
   lib name `nowplaying`) detects and controls the players. Lyvu polls its
@@ -61,9 +61,31 @@ Lyvu sends playback commands to real players.
 ## Web sources
 
 - Send the `User-Agent` in `src/net.rs` with each request. LRCLIB and
-  MusicBrainz require an app name, a version, and a link.
-- MusicBrainz allows one request each second. Its search often answers 503
-  when it is busy, so `musicbrainz()` waits between requests and tries again.
+  Wikimedia require an app name, a version, and a link.
+- MusicBrainz is slow and often answers 503. Never make a view wait for it.
+  The view thread sends the Wikidata document first, then calls
+  `net::song_more` or `net::artist_more` and sends the merged document as
+  `Fetched::SongMore` or `Fetched::ArtistMore`. When MusicBrainz fails, the
+  view stays as it is, with no message.
+- `musicbrainz()` keeps 1.1 s between requests and tries a 503 again, up to
+  5 times. Use the MusicBrainz ID from Wikidata (P434) for a lookup by ID,
+  because a search is busy more often.
+- `net::fill` merges the two sources: list fields (`LISTS`) join the names
+  of both, other fields keep the Wikidata value, MusicBrainz adds the roles
+  of known members and the members that Wikidata does not have, and the
+  Wikidata story or biography stays.
+- `net::find_artist` finds an artist through a Wikidata search for items with
+  a MusicBrainz artist ID (`haswbstatement:P434`). `net::song` searches for
+  items with that performer (`haswbstatement:P175=Q…`). A hit counts only when
+  its label or an alias is the name.
+- Wikidata keeps most names in the `mul` language, not in `en`. Ask for
+  `en|mul`, and use `mul` when `en` is missing.
+- A song often has several items: the song, its singles, and releases.
+  `net::song` puts the item with an English Wikipedia article first, and
+  takes missing facts from the other items.
+- "Part of" (P361) is the album only when its target is an album type.
+  Publication date is P577, lyrics by is P676, composer is P86, producer is
+  P162, and band members are P527 with start (P580) and end (P582) times.
 - LRCLIB gives word times only in the `lyricsfile` field of records with
   `hasWordSync`. `net::lyrics` prefers word times, then line times, then
   plain lyrics, and accepts a search result only when its length is within

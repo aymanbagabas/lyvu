@@ -1,10 +1,11 @@
 //! Lyrics, song, and artist details from web sources.
 //!
 //! - Lyrics: LRCLIB.
-//! - Song and artist facts: MusicBrainz.
-//! - Stories and biographies: Wikipedia, found through the Wikidata link
-//!   that MusicBrainz keeps.
+//! - Song and artist facts: Wikidata. MusicBrainz fills the gaps later, in
+//!   the background, because it is slow and often busy.
+//! - Stories and biographies: Wikipedia, through the Wikidata site links.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -54,50 +55,20 @@ fn agent() -> &'static ureq::Agent {
 
 /// Returns `None` for a 404 response.
 fn get_json(url: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
-    match get_status(url, query)? {
-        (200, v) | (404, v) => Ok(v),
-        (code, _) => Err(format!("{url} returned HTTP {code}")),
-    }
-}
-
-/// Returns the status code, and the body of a 200 response.
-fn get_status(url: &str, query: &[(&str, &str)]) -> Result<(u16, Option<Value>)> {
     let mut req = agent().get(url);
     for (k, v) in query {
         req = req.query(*k, *v);
     }
     let mut resp = req.call().map_err(|e| e.to_string())?;
-    let code = resp.status().as_u16();
-    if code != 200 {
-        return Ok((code, None));
+    match resp.status().as_u16() {
+        200 => resp
+            .body_mut()
+            .read_json()
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        404 => Ok(None),
+        code => Err(format!("{url} returned HTTP {code}")),
     }
-    let body = resp.body_mut().read_json().map_err(|e| e.to_string())?;
-    Ok((code, Some(body)))
-}
-
-/// MusicBrainz allows one request each second for each client. Its search
-/// is busy at times and gives 503, so a busy request tries again.
-fn musicbrainz(path: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let url = format!("https://musicbrainz.org/ws/2/{path}");
-    let mut q = query.to_vec();
-    q.push(("fmt", "json"));
-    for attempt in 0..5 {
-        {
-            let mut last = LAST.lock().unwrap();
-            let gap = Duration::from_millis(if attempt == 0 { 1100 } else { 2000 });
-            if let Some(t) = *last {
-                thread::sleep(gap.saturating_sub(t.elapsed()));
-            }
-            *last = Some(Instant::now());
-        }
-        match get_status(&url, &q)? {
-            (503, _) => continue,
-            (200, v) | (404, v) => return Ok(v),
-            (code, _) => return Err(format!("MusicBrainz returned HTTP {code}")),
-        }
-    }
-    Err("MusicBrainz is busy. Press r to try again.".into())
 }
 
 // -- Lyrics -----------------------------------------------------------------
@@ -188,226 +159,397 @@ fn from_lrclib(rec: &Value) -> Option<Lyrics> {
 
 // -- Song -------------------------------------------------------------------
 
+/// Instance types of an item that is a song and not a release of it.
+const SONG_TYPES: [&str; 2] = ["Q7366", "Q134556"];
+/// Instance types of an album. A song is "part of" (P361) its album, but
+/// "part of" can also point to a medley or a series.
+const ALBUM_TYPES: [&str; 5] = ["Q482994", "Q208569", "Q209939", "Q222910", "Q169930"];
+
 pub fn song(track: &Track) -> Result<Doc> {
     let title = clean_title(&track.title);
-    let mut query = format!("recording:\"{}\"", lucene(&title));
-    if !track.artist.is_empty() {
-        let artist = lucene(first_artist(&track.artist));
-        query.push_str(&format!(" AND artist:\"{artist}\""));
-    }
-    let found =
-        musicbrainz("recording", &[("query", &query), ("limit", "25")])?.unwrap_or_default();
-    let recordings = found["recordings"].as_array().cloned().unwrap_or_default();
-    let fits = |r: &&Value| {
-        r["score"].as_u64().unwrap_or(0) >= 90
-            && match (track.duration, r["length"].as_u64()) {
-                (Some(d), Some(ms)) => (d.as_millis() as i64 - ms as i64).abs() <= 5000,
-                _ => true,
-            }
+    let artist = match first_artist(&track.artist) {
+        "" => None,
+        name => find_artist(name)?,
     };
-    let album = track
-        .album
-        .as_deref()
-        .map(|a| clean_title(a).to_lowercase());
-    let on_album = |r: &Value| -> Option<Value> {
-        let album = album.as_deref()?;
-        r["releases"]
-            .as_array()?
-            .iter()
-            .find(|rel| clean_title(&text(&rel["title"])).to_lowercase() == album)
-            .cloned()
+    let filter = match &artist {
+        Some(a) => format!("haswbstatement:P175={}", text(&a["id"])),
+        None => "haswbstatement:P31=Q7366|P31=Q134556".into(),
     };
-    // Prefer the recording on the album that plays. Else prefer the
-    // earliest one, which is usually the original and not a compilation.
-    let rec = recordings
+    let hits = search(&format!("{filter} \"{}\"", unquote(&title)), 10)?;
+    let found = entities(&hits, "labels|aliases|descriptions|claims|sitelinks")?;
+    let artist_lower = track.artist.to_lowercase();
+    let mut items: Vec<&Value> = hits
         .iter()
-        .filter(fits)
-        .find(|r| on_album(r).is_some())
-        .or_else(|| {
-            recordings
+        .filter_map(|id| found.get(id))
+        .filter(|e| named(e, &title))
+        .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower))
+        .collect();
+    // Wikidata keeps the song, its singles, and some releases as separate
+    // items. The song with a Wikipedia article comes first. The others fill
+    // the facts that it does not have.
+    items.sort_by_key(|e| {
+        (
+            enwiki(e).is_none(),
+            !ids(e, "P31")
                 .iter()
-                .filter(fits)
-                .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
-        })
-        .or(recordings.first());
-    let Some(rec) = rec else {
+                .any(|t| SONG_TYPES.contains(&t.as_str())),
+        )
+    });
+    let Some(main) = items.first() else {
         return Ok(vec![Block::Text(
-            "MusicBrainz has no recording with this title and artist.".into(),
+            "Wikidata has no song with this title and artist.".into(),
         )]);
     };
-
-    let mut doc = vec![Block::Heading(text(&rec["title"]))];
-    doc.push(Block::Field("Artist", credit(&rec["artist-credit"])));
-    if let Some(ms) = rec["length"].as_u64() {
-        doc.push(Block::Field("Length", clock(Duration::from_millis(ms))));
-    }
-    if let Some(date) = rec["first-release-date"].as_str() {
-        doc.push(Block::Field("First released", date.to_owned()));
-    }
-    if let Some(rel) = on_album(rec) {
-        let date = rel["date"].as_str().map(|d| format!(" ({d})"));
-        let value = format!("{}{}", text(&rel["title"]), date.unwrap_or_default());
-        doc.push(Block::Field("Album", value));
-    }
-
-    let id = text(&rec["id"]);
-    // MusicBrainz is busy at times. Show what loaded, and tell what did not.
-    let mut missed = false;
-    let mut keep = |r: Result<Option<Value>>| {
-        r.unwrap_or_else(|_| {
-            missed = true;
-            None
-        })
-        .unwrap_or_default()
+    let claim = |p: &str| {
+        items
+            .iter()
+            .map(|e| ids(e, p))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default()
     };
-    let full = keep(musicbrainz(
-        &format!("recording/{id}"),
-        &[("inc", "work-rels+artist-rels+tags")],
-    ));
-    push_people(&mut doc, &full["relations"]);
-    push_tags(&mut doc, &full["tags"]);
 
-    let work = full["relations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|r| r["type"] == "performance")
-        .map(|r| text(&r["work"]["id"]));
-    let mut wiki = None;
-    if let Some(work) = work {
-        let w = keep(musicbrainz(
-            &format!("work/{work}"),
-            &[("inc", "artist-rels+url-rels")],
-        ));
-        push_people(&mut doc, &w["relations"]);
-        wiki = wikidata_link(&w["relations"]);
-    }
-    let story = wiki.map(|q| {
-        wikipedia(&q).unwrap_or_else(|_| {
-            missed = true;
-            None
+    let parts: Vec<String> = dedup(items.iter().flat_map(|e| ids(e, "P361")).collect());
+    let albums = entities(&parts, "labels|claims")?;
+    let player_album = track.album.as_deref().map(clean_title);
+    let mut albums: Vec<&Value> = parts
+        .iter()
+        .filter_map(|id| albums.get(id))
+        .filter(|e| {
+            ids(e, "P31")
+                .iter()
+                .any(|t| ALBUM_TYPES.contains(&t.as_str()))
         })
-    });
+        .collect();
+    albums.sort_by_key(|e| !player_album.as_deref().is_some_and(|a| same(&label(e), a)));
 
-    match story.flatten() {
-        Some((story, url)) => {
-            doc.push(Block::Heading("The story".into()));
+    let fields = [
+        ("Artist", claim("P175")),
+        ("Lyricist", claim("P676")),
+        ("Composer", claim("P86")),
+        ("Producer", claim("P162")),
+        ("Genre", claim("P136")),
+        ("Label", claim("P264")),
+    ];
+    let names = labels(&dedup(fields.iter().flat_map(|(_, v)| v.clone()).collect()))?;
+    let join = |ids: &[String]| {
+        let v = ids
+            .iter()
+            .filter_map(|id| names.get(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        dedup(v).into_iter().take(6).collect::<Vec<_>>().join(", ")
+    };
+
+    let mut doc = Vec::new();
+    if let Some(d) = items.iter().map(|e| description(e)).find(|d| !d.is_empty()) {
+        doc.push(Block::Text(d));
+    }
+    let (artist_field, people) = fields.split_at(1);
+    push(&mut doc, "Artist", join(&artist_field[0].1));
+    if let Some(album) = albums.first() {
+        let year = date(album, "P577").map(|d| format!(" ({})", year(&d).to_owned()));
+        push(
+            &mut doc,
+            "Album",
+            format!("{}{}", label(album), year.unwrap_or_default()),
+        );
+    }
+    if let Some(d) = earliest(items.iter().filter_map(|e| date(e, "P577"))) {
+        push(&mut doc, "Released", d);
+    }
+    if let Some(len) = items.iter().find_map(|e| seconds(e, "P2047")) {
+        push(&mut doc, "Length", clock(len));
+    }
+    for (name, v) in people {
+        push(&mut doc, name, join(v));
+    }
+
+    let page = items.iter().find_map(|e| enwiki(e));
+    match page.map(|p| wikipedia(&p)) {
+        Some(Ok(Some((story, url)))) => {
+            doc.push(Block::Heading(STORY.into()));
             doc.push(Block::Text(story));
             doc.push(Block::Source(url));
         }
-        None if missed => doc.push(Block::Text(
-            "Some details did not load because a source is busy. Press r to try again.".into(),
+        Some(Err(_)) => doc.push(Block::Text(
+            "The story did not load. Press r to try again.".into(),
         )),
-        None => doc.push(Block::Text(
+        _ => doc.push(Block::Text(
             "No story is known for this song. Wikipedia has no article for it.".into(),
         )),
     }
-    doc.push(Block::Source(format!(
-        "https://musicbrainz.org/recording/{id}"
-    )));
+    doc.push(Block::Source(wikidata_url(main)));
     Ok(doc)
 }
 
 // -- Artist -----------------------------------------------------------------
 
-/// Returns `None` when MusicBrainz has no artist with this name.
+/// Returns `None` when Wikidata has no music artist with this name.
 pub fn artist(name: &str) -> Result<Option<Doc>> {
-    let query = format!("artist:\"{}\"", lucene(name));
-    let found = musicbrainz("artist", &[("query", &query), ("limit", "5")])?.unwrap_or_default();
-    let Some(hit) = found["artists"]
-        .as_array()
-        .and_then(|a| a.first())
-        .filter(|a| a["score"].as_u64().unwrap_or(0) >= 90)
-    else {
+    let Some(a) = find_artist(name)? else {
         return Ok(None);
     };
-    let id = text(&hit["id"]);
-    let a = musicbrainz(
-        &format!("artist/{id}"),
-        &[("inc", "url-rels+artist-rels+tags")],
-    )?
-    .unwrap_or_default();
-
-    let mut doc = vec![Block::Heading(text(&a["name"]))];
-    if let Some(d) = a["disambiguation"].as_str().filter(|d| !d.is_empty()) {
-        doc.push(Block::Text(d.to_owned()));
-    }
-    if let Some(t) = a["type"].as_str() {
-        doc.push(Block::Field("Type", t.to_owned()));
-    }
-    let place = [&a["area"]["name"], &a["begin-area"]["name"]]
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect::<Vec<_>>();
-    if let Some(p) = place.first() {
-        doc.push(Block::Field("From", (*p).to_owned()));
-    }
-    let span = &a["life-span"];
-    if let Some(begin) = span["begin"].as_str() {
-        let end = span["end"].as_str().unwrap_or(if span["ended"] == true {
-            "?"
-        } else {
-            "present"
-        });
-        doc.push(Block::Field("Active", format!("{begin} – {end}")));
-    }
-    push_tags(&mut doc, &a["tags"]);
-
-    let rels = a["relations"].as_array().cloned().unwrap_or_default();
-    let members: Vec<String> = rels
-        .iter()
-        .filter(|r| r["type"] == "member of band" && r["direction"] == "backward")
-        .map(|r| {
-            let years = match (r["begin"].as_str(), r["end"].as_str()) {
-                (Some(b), Some(e)) => format!(" ({}–{})", year(b), year(e)),
-                (Some(b), None) if r["ended"] != true => format!(" ({}–)", year(b)),
+    let person = ids(&a, "P31").iter().any(|t| t == "Q5");
+    let members: Vec<(String, String)> = claims(&a, "P527")
+        .map(|c| {
+            let q = |p: &str| {
+                c["qualifiers"][p][0]["datavalue"]["value"]["time"]
+                    .as_str()
+                    .map(|t| year(t.trim_start_matches('+')).to_owned())
+            };
+            let years = match (q("P580"), q("P582")) {
+                (Some(b), Some(e)) => format!(" ({b}–{e})"),
+                (Some(b), None) => format!(" ({b}–)"),
                 _ => String::new(),
             };
-            format!("{}{years}", text(&r["artist"]["name"]))
+            (text(&c["mainsnak"]["datavalue"]["value"]["id"]), years)
         })
         .collect();
+    let (born, place, ended) = if person {
+        ("P569", "P19", "P570")
+    } else {
+        ("P571", "P740", "P576")
+    };
+    let mut wanted = ids(&a, "P31");
+    for p in [place, "P495", "P27", "P136", "P264"] {
+        wanted.extend(ids(&a, p));
+    }
+    wanted.extend(members.iter().map(|(id, _)| id.clone()));
+    let names = labels(&dedup(wanted))?;
+    let join = |p: &str, n: usize| {
+        let v = ids(&a, p)
+            .iter()
+            .filter_map(|id| names.get(id))
+            .cloned()
+            .collect::<Vec<_>>();
+        dedup(v).into_iter().take(n).collect::<Vec<_>>().join(", ")
+    };
+
+    let mut doc = Vec::new();
+    let d = description(&a);
+    if !d.is_empty() {
+        doc.push(Block::Text(d));
+    }
+    push(
+        &mut doc,
+        "Type",
+        if person {
+            "Person".into()
+        } else {
+            join("P31", 1)
+        },
+    );
+    let start = [date(&a, born).unwrap_or_default(), join(place, 1)];
+    let start = start
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect::<Vec<_>>();
+    push(
+        &mut doc,
+        if person { "Born" } else { "Formed" },
+        start.join(", "),
+    );
+    if let Some(end) = date(&a, ended) {
+        push(&mut doc, if person { "Died" } else { "Ended" }, end);
+    }
+    let country = join("P495", 2);
+    push(
+        &mut doc,
+        "From",
+        if country.is_empty() {
+            join("P27", 2)
+        } else {
+            country
+        },
+    );
+    push(&mut doc, "Genre", join("P136", 6));
+    push(&mut doc, "Label", join("P264", 4));
+
     if !members.is_empty() {
         doc.push(Block::Heading("Members".into()));
-        doc.extend(members.into_iter().map(|m| Block::Text(format!("• {m}"))));
+        doc.extend(
+            members.iter().filter_map(|(id, years)| {
+                names.get(id).map(|n| Block::Text(format!("• {n}{years}")))
+            }),
+        );
     }
 
-    if let Some((bio, url)) = wikidata_link(&a["relations"])
-        .map(|q| wikipedia(&q))
-        .transpose()?
-        .flatten()
-    {
-        doc.push(Block::Heading("Biography".into()));
+    if let Some((bio, url)) = enwiki(&a).map(|p| wikipedia(&p)).transpose()?.flatten() {
+        doc.push(Block::Heading(BIOGRAPHY.into()));
         doc.push(Block::Text(bio));
         doc.push(Block::Source(url));
     }
-    doc.push(Block::Source(format!(
-        "https://musicbrainz.org/artist/{id}"
-    )));
+    doc.push(Block::Source(wikidata_url(&a)));
     Ok(Some(doc))
+}
+
+/// Finds the item of a music artist: an item with a MusicBrainz artist ID
+/// (P434), whose English label or alias is the name.
+fn find_artist(name: &str) -> Result<Option<Value>> {
+    let hits = search(&format!("haswbstatement:P434 \"{}\"", unquote(name)), 5)?;
+    let found = entities(&hits, "labels|aliases")?;
+    let hit = hits
+        .iter()
+        .find(|id| found.get(*id).is_some_and(|e| named(e, name)));
+    let Some(id) = hit else {
+        return Ok(None);
+    };
+    let mut full = entities(
+        std::slice::from_ref(id),
+        "labels|descriptions|claims|sitelinks",
+    )?;
+    Ok(full.remove(id))
+}
+
+// -- Wikidata ---------------------------------------------------------------
+
+const WIKIDATA: &str = "https://www.wikidata.org/w/api.php";
+
+/// Returns the item IDs that a Wikidata full-text search finds, best first.
+fn search(query: &str, limit: usize) -> Result<Vec<String>> {
+    let limit = limit.to_string();
+    let found = get_json(
+        WIKIDATA,
+        &[
+            ("action", "query"),
+            ("list", "search"),
+            ("srsearch", query),
+            ("srnamespace", "0"),
+            ("srlimit", &limit),
+            ("format", "json"),
+        ],
+    )?
+    .unwrap_or_default();
+    Ok(found["query"]["search"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| text(&r["title"]))
+        .collect())
+}
+
+/// Gets items by ID, with the English Wikipedia site link. Wikidata keeps
+/// most names in the "mul" language, and English names only when they are
+/// different.
+fn entities(ids: &[String], props: &str) -> Result<HashMap<String, Value>> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(50) {
+        let joined = chunk.join("|");
+        let found = get_json(
+            WIKIDATA,
+            &[
+                ("action", "wbgetentities"),
+                ("ids", &joined),
+                ("props", props),
+                ("languages", "en|mul"),
+                ("sitefilter", "enwiki"),
+                ("format", "json"),
+            ],
+        )?
+        .unwrap_or_default();
+        if let Some(Value::Object(map)) = found.get("entities") {
+            out.extend(map.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Returns the English labels of items, by ID.
+fn labels(ids: &[String]) -> Result<HashMap<String, String>> {
+    Ok(entities(ids, "labels")?
+        .into_iter()
+        .map(|(id, e)| (id, label(&e)))
+        .filter(|(_, l)| !l.is_empty())
+        .collect())
+}
+
+/// The statements of a property, without the deprecated ones.
+fn claims<'a>(e: &'a Value, p: &str) -> impl Iterator<Item = &'a Value> {
+    e["claims"][p]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["rank"] != "deprecated")
+}
+
+/// The item IDs that a property points to.
+fn ids(e: &Value, p: &str) -> Vec<String> {
+    claims(e, p)
+        .filter_map(|c| c["mainsnak"]["datavalue"]["value"]["id"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The earliest date of a property, as precise as Wikidata knows it.
+fn date(e: &Value, p: &str) -> Option<String> {
+    earliest(claims(e, p).filter_map(|c| {
+        let v = &c["mainsnak"]["datavalue"]["value"];
+        let t = v["time"].as_str()?.strip_prefix('+')?;
+        let len = match v["precision"].as_u64()? {
+            11.. => 10,
+            10 => 7,
+            9 => 4,
+            _ => return None,
+        };
+        t.get(..len).map(str::to_owned)
+    }))
+}
+
+/// The earliest year, and the most precise date in that year. A bare `1975`
+/// often stands next to `1975-10-31`.
+fn earliest(dates: impl Iterator<Item = String>) -> Option<String> {
+    dates.min_by(|a, b| year(a).cmp(year(b)).then(b.len().cmp(&a.len())))
+}
+
+/// A duration property in seconds.
+fn seconds(e: &Value, p: &str) -> Option<Duration> {
+    claims(e, p).find_map(|c| {
+        let v = &c["mainsnak"]["datavalue"]["value"];
+        if !v["unit"].as_str()?.ends_with("/Q11574") {
+            return None;
+        }
+        let s: f64 = v["amount"].as_str()?.parse().ok()?;
+        Some(Duration::from_secs_f64(s))
+    })
+}
+
+fn label(e: &Value) -> String {
+    let l = &e["labels"];
+    text(if l["en"].is_null() {
+        &l["mul"]["value"]
+    } else {
+        &l["en"]["value"]
+    })
+}
+
+/// Tells if a label or an alias of the item is the name.
+fn named(e: &Value, name: &str) -> bool {
+    same(&label(e), name)
+        || ["en", "mul"]
+            .iter()
+            .flat_map(|lang| e["aliases"][lang].as_array().into_iter().flatten())
+            .any(|a| same(&text(&a["value"]), name))
+}
+
+fn description(e: &Value) -> String {
+    text(&e["descriptions"]["en"]["value"])
+}
+
+fn enwiki(e: &Value) -> Option<String> {
+    e["sitelinks"]["enwiki"]["title"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn wikidata_url(e: &Value) -> String {
+    format!("https://www.wikidata.org/wiki/{}", text(&e["id"]))
 }
 
 // -- Wikipedia --------------------------------------------------------------
 
-fn wikidata_link(relations: &Value) -> Option<String> {
-    relations
-        .as_array()?
-        .iter()
-        .find(|r| r["type"] == "wikidata")?["url"]["resource"]
-        .as_str()?
-        .rsplit('/')
-        .next()
-        .map(str::to_owned)
-}
-
-/// Returns the English Wikipedia summary and the page address.
-fn wikipedia(qid: &str) -> Result<Option<(String, String)>> {
-    let url = format!("https://www.wikidata.org/wiki/Special:EntityData/{qid}.json");
-    let Some(data) = get_json(&url, &[])? else {
-        return Ok(None);
-    };
-    let Some(title) = data["entities"][qid]["sitelinks"]["enwiki"]["title"].as_str() else {
-        return Ok(None);
-    };
+/// Returns the summary of an English Wikipedia page and its address.
+fn wikipedia(title: &str) -> Result<Option<(String, String)>> {
     let page = title.replace(' ', "_");
     let Some(summary) = get_json(
         &format!("https://en.wikipedia.org/api/rest_v1/page/summary/{page}"),
@@ -424,40 +566,448 @@ fn wikipedia(qid: &str) -> Result<Option<(String, String)>> {
     Ok((!extract.is_empty()).then_some((extract, link)))
 }
 
-// -- Helpers ----------------------------------------------------------------
+// -- MusicBrainz ------------------------------------------------------------
 
-fn push_people(doc: &mut Doc, relations: &Value) {
-    for (kind, label) in [
-        ("composer", "Composer"),
-        ("lyricist", "Lyricist"),
-        ("writer", "Writer"),
-        ("producer", "Producer"),
-    ] {
-        let mut names: Vec<String> = relations
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["type"] == kind)
-            .map(|r| text(&r["artist"]["name"]))
-            .collect();
-        names.dedup();
-        if !names.is_empty() {
-            doc.push(Block::Field(label, names.join(", ")));
+/// Details from MusicBrainz that fill the gaps of a Wikidata document.
+#[derive(Default)]
+struct Extra {
+    fields: Vec<(&'static str, String)>,
+    /// The name of each member, and the text to show for the member.
+    members: Vec<(String, String)>,
+    /// The story or biography, with the address of the page.
+    story: Option<(String, String)>,
+    source: String,
+}
+
+impl Extra {
+    fn field(&mut self, name: &'static str, value: String) {
+        if !value.is_empty() {
+            self.fields.push((name, value));
         }
     }
 }
 
-fn push_tags(doc: &mut Doc, tags: &Value) {
-    let mut tags: Vec<&Value> = tags.as_array().into_iter().flatten().collect();
-    tags.sort_by_key(|t| std::cmp::Reverse(t["count"].as_i64().unwrap_or(0)));
-    let names: Vec<&str> = tags
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .take(6)
-        .collect();
-    if !names.is_empty() {
-        doc.push(Block::Field("Tags", names.join(", ")));
+/// Adds the MusicBrainz details to a song document. Returns `None` when
+/// MusicBrainz adds nothing.
+pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
+    let mut doc = doc.unwrap_or_default();
+    let has = |label: &str| has_field(&doc, label);
+    let has_story = has_heading(&doc, STORY);
+
+    let title = clean_title(&track.title);
+    let mut query = format!("recording:\"{}\"", lucene(&title));
+    if !track.artist.is_empty() {
+        let artist = lucene(first_artist(&track.artist));
+        query.push_str(&format!(" AND artist:\"{artist}\""));
     }
+    let found =
+        musicbrainz("recording", &[("query", &query), ("limit", "25")])?.unwrap_or_default();
+    let recordings = found["recordings"].as_array().cloned().unwrap_or_default();
+    let fits = |r: &&Value| {
+        r["score"].as_u64().unwrap_or(0) >= 90
+            && match (track.duration, r["length"].as_u64()) {
+                (Some(d), Some(ms)) => (d.as_millis() as i64 - ms as i64).abs() <= 5000,
+                _ => true,
+            }
+    };
+    let album = track.album.as_deref().map(clean_title);
+    let on_album = |r: &Value| -> Option<Value> {
+        let album = album.as_deref()?;
+        r["releases"]
+            .as_array()?
+            .iter()
+            .find(|rel| same(&clean_title(&text(&rel["title"])), album))
+            .cloned()
+    };
+    // Prefer the recording on the album that plays. Else prefer the
+    // earliest one, which is usually the original and not a compilation.
+    let rec = recordings
+        .iter()
+        .filter(fits)
+        .find(|r| on_album(r).is_some())
+        .or_else(|| {
+            recordings
+                .iter()
+                .filter(fits)
+                .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
+        });
+    let Some(rec) = rec else {
+        return Ok(None);
+    };
+
+    let id = text(&rec["id"]);
+    let mut extra = Extra {
+        source: format!("https://musicbrainz.org/recording/{id}"),
+        ..Extra::default()
+    };
+    extra.field("Artist", credit(&rec["artist-credit"]));
+    if let Some(rel) = on_album(rec) {
+        let date = rel["date"].as_str().map(|d| format!(" ({})", year(d)));
+        extra.field(
+            "Album",
+            format!("{}{}", text(&rel["title"]), date.unwrap_or_default()),
+        );
+    }
+    extra.field("Released", text(&rec["first-release-date"]));
+    if let Some(ms) = rec["length"].as_u64() {
+        extra.field("Length", clock(Duration::from_millis(ms)));
+    }
+
+    let full = musicbrainz(
+        &format!("recording/{id}"),
+        &[("inc", "work-rels+artist-rels+genres")],
+    )?
+    .unwrap_or_default();
+    let work = full["relations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["type"] == "performance")
+        .map(|r| text(&r["work"]["id"]));
+    // A busy source must not drop what already loaded.
+    let work = work
+        .and_then(|w| musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]).ok())
+        .flatten()
+        .unwrap_or_default();
+    let people = |kind: &str| {
+        let mut names: Vec<String> = [&full["relations"], &work["relations"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter(|r| r["type"] == kind)
+            .map(|r| text(&r["artist"]["name"]))
+            .collect();
+        names = dedup(names);
+        names.join(", ")
+    };
+    let (lyricist, composer) = (people("lyricist"), people("composer"));
+    let writer = people("writer");
+    let producer = people("producer");
+    extra.field("Lyricist", lyricist.clone());
+    extra.field("Composer", composer.clone());
+    if lyricist.is_empty() && composer.is_empty() && !has("Lyricist") && !has("Composer") {
+        extra.field("Writer", writer);
+    }
+    extra.field("Producer", producer);
+    extra.field("Genre", genres(&full["genres"]));
+    if !has_story {
+        extra.story = wikidata_link(&work["relations"])
+            .and_then(|q| story_of(&q).ok())
+            .flatten();
+    }
+
+    Ok(fill(&mut doc, extra, STORY).then_some(doc))
+}
+
+/// Adds the MusicBrainz details to an artist document. Returns `None` when
+/// MusicBrainz adds nothing.
+pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
+    let mut doc = doc.unwrap_or_default();
+    let person = doc
+        .iter()
+        .any(|b| matches!(b, Block::Field("Type", t) if t == "Person"));
+
+    // The ID from Wikidata saves a search, and a lookup by ID is busy less
+    // often than a search.
+    let id = match find_artist(name).ok().flatten().and_then(|a| {
+        claims(&a, "P434").find_map(|c| {
+            c["mainsnak"]["datavalue"]["value"]
+                .as_str()
+                .map(str::to_owned)
+        })
+    }) {
+        Some(id) => id,
+        None => {
+            let query = format!("artist:\"{}\"", lucene(name));
+            let found =
+                musicbrainz("artist", &[("query", &query), ("limit", "5")])?.unwrap_or_default();
+            let hit = found["artists"].as_array().and_then(|a| {
+                a.iter().find(|a| {
+                    a["score"].as_u64().unwrap_or(0) >= 90 && same(&text(&a["name"]), name)
+                })
+            });
+            match hit {
+                Some(hit) => text(&hit["id"]),
+                None => return Ok(None),
+            }
+        }
+    };
+    let a = musicbrainz(
+        &format!("artist/{id}"),
+        &[("inc", "artist-rels+url-rels+genres")],
+    )?
+    .unwrap_or_default();
+    if a.is_null() {
+        return Ok(None);
+    }
+
+    let person = person || a["type"] == "Person";
+    let mut extra = Extra {
+        source: format!("https://musicbrainz.org/artist/{id}"),
+        ..Extra::default()
+    };
+    extra.field("Type", text(&a["type"]));
+    let place = text(&a["begin-area"]["name"]);
+    let start = [text(&a["life-span"]["begin"]), place]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    extra.field(if person { "Born" } else { "Formed" }, start.join(", "));
+    extra.field(
+        if person { "Died" } else { "Ended" },
+        text(&a["life-span"]["end"]),
+    );
+    extra.field("From", text(&a["area"]["name"]));
+    extra.field("Genre", genres(&a["genres"]));
+    extra.members = a["relations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["type"] == "member of band" && r["direction"] == "backward")
+        .map(|r| {
+            let years = match (r["begin"].as_str(), r["end"].as_str()) {
+                (Some(b), Some(e)) => format!(" ({}–{})", year(b), year(e)),
+                (Some(b), None) if r["ended"] != true => format!(" ({}–)", year(b)),
+                _ => String::new(),
+            };
+            let roles: Vec<&str> = r["attributes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|a| !matches!(*a, "original" | "founder" | "additional"))
+                .collect();
+            let roles = if roles.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", roles.join(", "))
+            };
+            let name = text(&r["artist"]["name"]);
+            (name.clone(), format!("{name}{years}{roles}"))
+        })
+        .collect();
+    if !has_heading(&doc, BIOGRAPHY) {
+        extra.story = wikidata_link(&a["relations"])
+            .and_then(|q| story_of(&q).ok())
+            .flatten();
+    }
+
+    Ok(fill(&mut doc, extra, BIOGRAPHY).then_some(doc))
+}
+
+const STORY: &str = "The story";
+const BIOGRAPHY: &str = "Biography";
+
+/// Fields that list names. The names of both sources join in them.
+const LISTS: [&str; 6] = [
+    "Lyricist", "Composer", "Writer", "Producer", "Genre", "Label",
+];
+
+/// Adds MusicBrainz details to a Wikidata document. A list field gets the
+/// names that it does not have. Another field keeps the Wikidata value, and
+/// gets the MusicBrainz value only when it is missing. Returns `true` when
+/// it adds a detail.
+fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
+    let mut added = false;
+    // A document with no facts holds only a "not found" message.
+    if !doc.iter().any(|b| matches!(b, Block::Field(..))) {
+        let empty = extra.fields.is_empty() && extra.members.is_empty() && extra.story.is_none();
+        if empty {
+            return false;
+        }
+        doc.retain(|b| !matches!(b, Block::Text(t) if t.starts_with("Wikidata has no")));
+    }
+
+    let mut at = doc
+        .iter()
+        .rposition(|b| matches!(b, Block::Field(..)))
+        .map_or(
+            usize::from(matches!(doc.first(), Some(Block::Text(_)))),
+            |i| i + 1,
+        );
+    for (name, value) in extra.fields {
+        let old = doc.iter_mut().find_map(|b| match b {
+            Block::Field(l, v) if *l == name => Some(v),
+            _ => None,
+        });
+        match old {
+            None => {
+                doc.insert(at, Block::Field(name, value));
+                at += 1;
+                added = true;
+            }
+            Some(old) if LISTS.contains(&name) => {
+                // Long genre lists are noise.
+                let room = match name {
+                    "Genre" => 6usize.saturating_sub(old.split(", ").count()),
+                    _ => usize::MAX,
+                };
+                let new: Vec<&str> = value
+                    .split(", ")
+                    .filter(|n| !old.split(", ").any(|o| same(o, n)))
+                    .take(room)
+                    .collect();
+                if !new.is_empty() {
+                    old.push_str(&format!(", {}", new.join(", ")));
+                    added = true;
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    // Sections go before the links at the end, and the members go before
+    // the biography.
+    let tail = |doc: &Doc| {
+        doc.iter()
+            .rposition(|b| !matches!(b, Block::Source(_)))
+            .map_or(0, |i| i + 1)
+    };
+    if !extra.members.is_empty() {
+        if !has_heading(doc, "Members") {
+            let at = doc
+                .iter()
+                .position(|b| matches!(b, Block::Heading(h) if h == story_heading))
+                .unwrap_or_else(|| tail(doc));
+            doc.insert(at, Block::Heading("Members".into()));
+        }
+        let start = doc
+            .iter()
+            .position(|b| matches!(b, Block::Heading(h) if h == "Members"))
+            .map_or(0, |i| i + 1);
+        let mut end = start
+            + doc[start..]
+                .iter()
+                .take_while(|b| matches!(b, Block::Text(_)))
+                .count();
+        for (name, line) in extra.members {
+            // A Wikidata member is `• Name (years)`. MusicBrainz adds the
+            // roles to it.
+            let known = doc[start..end].iter_mut().find_map(|b| match b {
+                Block::Text(t) => {
+                    let n = t.trim_start_matches("• ");
+                    let n = n.split(" (").next().unwrap_or(n);
+                    same(n, &name).then_some(t)
+                }
+                _ => None,
+            });
+            match known {
+                Some(t) => {
+                    if let Some((_, roles)) = line.split_once(": ")
+                        && !t.contains(": ")
+                    {
+                        t.push_str(&format!(": {roles}"));
+                        added = true;
+                    }
+                }
+                None => {
+                    doc.insert(end, Block::Text(format!("• {line}")));
+                    end += 1;
+                    added = true;
+                }
+            }
+        }
+    }
+    if let Some((story, url)) = extra.story.filter(|_| !has_heading(doc, story_heading)) {
+        doc.retain(|b| !matches!(b, Block::Text(t) if t.starts_with("No story is known")));
+        let at = tail(doc);
+        let section = [
+            Block::Heading(story_heading.into()),
+            Block::Text(story),
+            Block::Source(url),
+        ];
+        doc.splice(at..at, section);
+        added = true;
+    }
+    if added {
+        if !doc.iter().any(|b| matches!(b, Block::Heading(_)))
+            && story_heading == STORY
+            && !doc
+                .iter()
+                .any(|b| matches!(b, Block::Text(t) if t.starts_with("No story")))
+        {
+            doc.push(Block::Text(
+                "No story is known for this song. Wikipedia has no article for it.".into(),
+            ));
+        }
+        doc.push(Block::Source(extra.source));
+    }
+    added
+}
+
+fn has_field(doc: &Doc, label: &str) -> bool {
+    doc.iter()
+        .any(|b| matches!(b, Block::Field(l, _) if *l == label))
+}
+
+fn has_heading(doc: &Doc, heading: &str) -> bool {
+    doc.iter()
+        .any(|b| matches!(b, Block::Heading(h) if h == heading))
+}
+
+/// Returns the English Wikipedia summary of a Wikidata item.
+fn story_of(qid: &str) -> Result<Option<(String, String)>> {
+    let found = entities(&[qid.to_owned()], "sitelinks")?;
+    match found.get(qid).and_then(enwiki) {
+        Some(page) => wikipedia(&page),
+        None => Ok(None),
+    }
+}
+
+/// MusicBrainz allows one request each second for each client. Its search
+/// is busy at times and gives 503, so a busy request tries again.
+fn musicbrainz(path: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let url = format!("https://musicbrainz.org/ws/2/{path}");
+    for attempt in 0..5 {
+        {
+            let mut last = LAST.lock().unwrap();
+            let gap = Duration::from_millis(if attempt == 0 { 1100 } else { 2000 });
+            if let Some(t) = *last {
+                thread::sleep(gap.saturating_sub(t.elapsed()));
+            }
+            *last = Some(Instant::now());
+        }
+        let mut req = agent().get(&url).query("fmt", "json");
+        for (k, v) in query {
+            req = req.query(*k, *v);
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        match resp.status().as_u16() {
+            503 => continue,
+            200 => {
+                return resp
+                    .body_mut()
+                    .read_json()
+                    .map(Some)
+                    .map_err(|e| e.to_string());
+            }
+            404 => return Ok(None),
+            code => return Err(format!("MusicBrainz returned HTTP {code}")),
+        }
+    }
+    Err("MusicBrainz is busy".into())
+}
+
+fn wikidata_link(relations: &Value) -> Option<String> {
+    relations
+        .as_array()?
+        .iter()
+        .find(|r| r["type"] == "wikidata")?["url"]["resource"]
+        .as_str()?
+        .rsplit('/')
+        .next()
+        .map(str::to_owned)
+}
+
+fn genres(v: &Value) -> String {
+    let mut list: Vec<&Value> = v.as_array().into_iter().flatten().collect();
+    list.sort_by_key(|g| std::cmp::Reverse(g["count"].as_i64().unwrap_or(0)));
+    list.iter()
+        .filter_map(|g| g["name"].as_str())
+        .take(6)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn credit(v: &Value) -> String {
@@ -474,6 +1024,42 @@ fn credit(v: &Value) -> String {
         .collect()
 }
 
+fn lucene(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// -- Helpers ----------------------------------------------------------------
+
+fn push(doc: &mut Doc, name: &'static str, value: String) {
+    if !value.is_empty() {
+        doc.push(Block::Field(name, value));
+    }
+}
+
+fn dedup(mut v: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|x| seen.insert(x.clone()));
+    v
+}
+
+/// Compares names without case, spaces, and punctuation, so that
+/// `Don’t Stop Me Now` is the same as `Don't stop me now`.
+fn same(a: &str, b: &str) -> bool {
+    let key = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let (a, b) = (key(a), key(b));
+    !a.is_empty() && a == b
+}
+
+/// Removes quotes, which would end a phrase in a search.
+fn unquote(s: &str) -> String {
+    s.replace('"', " ")
+}
+
 fn text(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
@@ -485,10 +1071,6 @@ fn year(date: &str) -> &str {
 pub fn clock(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
-}
-
-fn lucene(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// The first of several artists that a player joins, such as `A, B` or
@@ -559,5 +1141,69 @@ mod tests {
         assert_eq!(first_artist("Daft Punk feat. Pharrell"), "Daft Punk");
         assert_eq!(first_artist("Simon & Garfunkel"), "Simon & Garfunkel");
         assert_eq!(first_artist("Radiohead"), "Radiohead");
+    }
+
+    #[test]
+    fn fills_a_document_with_musicbrainz_details() {
+        let mut doc = vec![
+            Block::Text("British rock band".into()),
+            Block::Field("Type", "musical group".into()),
+            Block::Field("Genre", "progressive rock, art rock".into()),
+            Block::Heading("Members".into()),
+            Block::Text("• Alan Parsons (1975–1990)".into()),
+            Block::Heading(BIOGRAPHY.into()),
+            Block::Text("A band.".into()),
+            Block::Source("https://en.wikipedia.org/wiki/X".into()),
+            Block::Source("https://www.wikidata.org/wiki/Q1".into()),
+        ];
+        let extra = Extra {
+            fields: vec![
+                ("Type", "Group".into()),
+                ("From", "United Kingdom".into()),
+                ("Genre", "Art Rock, pop rock".into()),
+            ],
+            members: vec![
+                (
+                    "Alan Parsons".into(),
+                    "Alan Parsons (1975–1990): keyboard".into(),
+                ),
+                ("Eric Woolfson".into(), "Eric Woolfson: vocals".into()),
+            ],
+            story: Some(("Other.".into(), "https://x".into())),
+            source: "https://musicbrainz.org/artist/1".into(),
+        };
+        assert!(fill(&mut doc, extra, BIOGRAPHY));
+        let fields: Vec<_> = doc
+            .iter()
+            .filter_map(|b| match b {
+                Block::Field(l, v) => Some(format!("{l}: {v}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "Type: musical group",
+                "Genre: progressive rock, art rock, pop rock",
+                "From: United Kingdom",
+            ]
+        );
+        assert!(doc.contains(&Block::Text("• Alan Parsons (1975–1990): keyboard".into())));
+        assert!(doc.contains(&Block::Text("• Eric Woolfson: vocals".into())));
+        // The biography that Wikidata found stays the only one.
+        assert!(!doc.contains(&Block::Text("Other.".into())));
+        assert_eq!(
+            doc.last(),
+            Some(&Block::Source("https://musicbrainz.org/artist/1".into()))
+        );
+    }
+
+    #[test]
+    fn matches_names_and_dates() {
+        assert!(same("Don’t Stop Me Now", "don't stop me now"));
+        assert!(same("Simon & Garfunkel", "Simon &  Garfunkel"));
+        assert!(!same("Queen", "Queens"));
+        let dates = ["1976", "1975", "1975-10-31"].map(String::from);
+        assert_eq!(earliest(dates.into_iter()).as_deref(), Some("1975-10-31"));
     }
 }

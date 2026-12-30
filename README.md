@@ -25,9 +25,12 @@ position. Lyvu adds a progress bar and playback buttons.
   is bold. When LRCLIB has word times for the song, the words of the sung
   line turn bold one by one, and the rest of that line stays faint. Lyvu prefers
   a record with word times, then one with line times, then plain lyrics.
-- **Song and artist details:** [MusicBrainz](https://musicbrainz.org) for
-  credits and members, and Wikipedia, through Wikidata, for the story of the
-  song and the biography of the artist.
+- **Song and artist details:** [Wikidata](https://www.wikidata.org) for
+  credits, albums, dates, and band members, and
+  [Wikipedia](https://en.wikipedia.org) for the story of the song and the
+  biography of the artist. [MusicBrainz](https://musicbrainz.org) then adds
+  more credits, genres, and the roles of band members in the background. It
+  is often busy, so the view shows first and does not wait for it.
 
 ## Run
 
