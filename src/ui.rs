@@ -398,6 +398,10 @@ fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, row
                 );
             }
             Block::Source(url) => {
+                // A run of links has a blank line before it.
+                if n > 0 && !matches!(doc[n - 1], Block::Source(_)) {
+                    rows.push(Row::new("", Style::new()));
+                }
                 let mut row = Row::new(url.clone(), Style::new().faint());
                 row.action = Some(Action::Open(url.clone()));
                 rows.push(row);
