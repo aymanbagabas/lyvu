@@ -2,9 +2,10 @@
 
 Lyrics, song stories, and artist details for the song that plays now, in
 your terminal. The interface follows the old
-[Lyvi](https://github.com/ok100/lyvi/tree/legacy): one column of text, a bold
-`Artist - Title` header, and a status bar with the view and the scroll
-position. Lyvu adds a progress bar and playback buttons.
+[Lyvi](https://github.com/ok100/lyvi/tree/legacy): one column of text, a
+two-line header with the title in bold and the artist, and a status bar
+with the view and the scroll position. Lyvu adds a progress bar and
+playback buttons.
 
 ```
  Queen - Bohemian Rhapsody
@@ -31,12 +32,23 @@ position. Lyvu adds a progress bar and playback buttons.
   biography of the artist. [MusicBrainz](https://musicbrainz.org) then adds
   more credits, genres, and the roles of band members in the background. It
   is often busy, so the view shows first and does not wait for it.
-- **Cache:** Lyvu keeps the lyrics and details that it finds in the user
-  cache directory (`~/Library/Caches/lyvu` on macOS, `$XDG_CACHE_HOME/lyvu`
-  or `~/.cache/lyvu` on Linux, and `%LOCALAPPDATA%\lyvu` on Windows). A
-  cached song loads with no requests. Press `r` to load the view again and
-  replace its cache entry. Lyvu removes entries that it did not use for 90
-  days.
+- **Artwork:** the album artwork shows at the left of the header in the
+  lyrics view, and large at the top of the song view. Click the header
+  artwork to show it over the screen; a click, `Esc`, or `q` closes it.
+  Lyvu reads the artwork from the player, and else finds it with the
+  [iTunes Search API](https://performance-partners.apple.com/search-api).
+  A photo of the artist shows at the top of the artist view. It comes from
+  Wikidata, and else from [Deezer](https://www.deezer.com). In terminals
+  with the kitty graphics protocol (Unicode placeholders), Lyvu shows the
+  images. In other terminals, it shows their colors with half blocks.
+  Lyvu asks the terminal at start, and changes to the image when the
+  terminal answers.
+- **Cache:** Lyvu keeps the lyrics, the details, and the downloaded images
+  that it finds in the user cache directory (`~/Library/Caches/lyvu` on
+  macOS, `$XDG_CACHE_HOME/lyvu` or `~/.cache/lyvu` on Linux, and
+  `%LOCALAPPDATA%\lyvu` on Windows). A cached song loads with no requests.
+  Press `r` to load the view and its images again, and replace their cache
+  entries. Lyvu removes entries that it did not use for 90 days.
 
 ## Run
 
@@ -76,6 +88,7 @@ any case. `--list` shows the identifiers, and marks the current player with
 | Progress bar | Click or drag to seek. While you drag, the lyrics and the time show the new position |
 | Time, progress bar | Turn the wheel to seek 5 seconds |
 | View name | Click to go to the next view |
+| Artwork | Click to show it large |
 | `follow` | Click to follow the sung line again |
 | Link | Click to open it in the browser |
 | Text | Turn the wheel to scroll |

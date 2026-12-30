@@ -2,22 +2,24 @@
 //! now, with player controls.
 
 mod cache;
+mod images;
 mod lrc;
 mod net;
 mod ui;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nowplaying::{Client, Event as PlayerEvent, PlaybackStatus, Player, Status, Watch};
+use nowplaying::{Artwork, Client, Event as PlayerEvent, PlaybackStatus, Player, Status, Watch};
+use uncurses::ansi::winop::REQUEST_WINDOW_PIXEL_SIZE;
 use uncurses::buffer::Bounded;
 use uncurses::event::{Event, Key, MouseButton};
-use uncurses::program::{MouseTracking, Program, ProgramOptions};
+use uncurses::program::{MouseTracking, Program, ProgramOptions, StdioProgram};
 use uncurses::terminal::Terminal;
 
 use crate::lrc::Lyrics;
@@ -61,6 +63,7 @@ pub const MOUSE: &[(&str, &str)] = &[
     ("Progress bar", "Click or drag to seek"),
     ("Time, bar", "Wheel to seek 5 seconds"),
     ("View name", "Go to the next view"),
+    ("Artwork", "Show it large"),
     ("Link", "Open it in the browser"),
     ("Wheel", "Scroll"),
 ];
@@ -82,6 +85,8 @@ pub enum Action {
     },
     Follow,
     Open(String),
+    /// The artwork at the left of the header.
+    Art,
 }
 
 /// A part of one screen row that a click acts on.
@@ -141,6 +146,42 @@ enum Fetched {
     SongMore(Doc),
     /// The artist document with the gaps filled from MusicBrainz.
     ArtistMore(Doc),
+    Art(Result<Option<images::Art>, String>),
+    Photo(Result<Option<images::Art>, String>),
+}
+
+/// The photo of the artist. It stays while the tracks have the same artist.
+#[derive(Default)]
+pub struct Photo {
+    /// The artist in lowercase, which is also the cache key.
+    artist: String,
+    pub art: Option<images::Art>,
+    /// The photo is to load when the artist view shows.
+    wanted: bool,
+    /// The generation of the photo loads. It changes only with the artist
+    /// and with `r`, so a load in flight stays good for the next track of
+    /// the same artist.
+    live: Arc<AtomicU64>,
+}
+
+impl Photo {
+    fn follow(&mut self, artist: &str) {
+        let artist = artist.to_lowercase();
+        if artist != self.artist {
+            self.artist = artist;
+            self.art = None;
+            self.reload();
+        }
+    }
+
+    fn reload(&mut self) {
+        self.wanted = !self.artist.is_empty();
+        self.live.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn generation(&self) -> u64 {
+        self.live.load(Ordering::Relaxed)
+    }
 }
 
 /// Everything that the screen shows.
@@ -178,6 +219,16 @@ pub struct State {
     pub offset_ms: i64,
     /// Set by `r`: the next load skips the cache.
     refresh: bool,
+    pub graphics: images::Graphics,
+    pub art: Option<images::Art>,
+    pub photo: Photo,
+    /// The size of a cell in pixels (width, height), for the shape of the
+    /// artwork.
+    pub cell: (u16, u16),
+    /// The artwork of the track is to load.
+    art_wanted: bool,
+    /// The artwork shows large over the other views.
+    pub expanded: bool,
     tx: Sender<(u64, Fetched)>,
 }
 
@@ -207,6 +258,12 @@ impl State {
             scrub: None,
             offset_ms: 0,
             refresh: false,
+            graphics: images::Graphics::default(),
+            art: None,
+            photo: Photo::default(),
+            cell: CELL,
+            art_wanted: false,
+            expanded: false,
             tx,
         }
     }
@@ -318,6 +375,11 @@ impl State {
                 self.follow = true;
                 self.offset_ms = 0;
                 self.scrub = None;
+                self.art = None;
+                self.art_wanted = true;
+                self.expanded = false;
+                self.photo
+                    .follow(self.track.as_ref().map_or("", |t| &t.artist));
             }
         }
     }
@@ -332,6 +394,24 @@ impl State {
         let refresh = std::mem::take(&mut self.refresh);
         let key = cache::track_key(&track);
         let writer = |kind| cache::Writer::new(kind, key.clone(), generation, self.live.clone());
+        if std::mem::take(&mut self.art_wanted)
+            && let Some(id) = self.active.clone()
+        {
+            let (track, live) = (track.clone(), self.live.clone());
+            spawn(&self.tx, generation, move || {
+                let cache = |key: String| cache::Writer::new("art", key, generation, live.clone());
+                Fetched::Art(load_art(&id, &track, refresh, cache))
+            });
+        }
+        if self.view == View::Artist && std::mem::take(&mut self.photo.wanted) {
+            let generation = self.photo.generation();
+            let (key, live) = (self.photo.artist.clone(), self.photo.live.clone());
+            let cache = cache::Writer::new("photo", key, generation, live);
+            let artist = track.artist.clone();
+            spawn(&self.tx, generation, move || {
+                Fetched::Photo(load_photo(&artist, refresh, &cache))
+            });
+        }
         if let Load::Idle = self.lyrics {
             self.lyrics = Load::Loading;
             let (track, cache) = (track.clone(), writer("lyrics"));
@@ -450,6 +530,15 @@ impl State {
     }
 
     fn on_fetched(&mut self, generation: u64, fetched: Fetched) {
+        if let Fetched::Photo(r) = fetched {
+            // A failure keeps the photo that shows, if any.
+            if let Ok(art) = r
+                && generation == self.photo.generation()
+            {
+                self.photo.art = art;
+            }
+            return;
+        }
         if generation != self.generation {
             return;
         }
@@ -462,6 +551,12 @@ impl State {
             Fetched::Artist(r) => self.artist = done(r),
             Fetched::SongMore(doc) => self.song = Load::Ready(doc),
             Fetched::ArtistMore(doc) => self.artist = Load::Ready(Some(doc)),
+            // A failure keeps the artwork that shows, if any.
+            Fetched::Art(Ok(art)) => {
+                self.art = art;
+                self.expanded &= self.art.is_some();
+            }
+            Fetched::Art(Err(_)) | Fetched::Photo(_) => {}
         }
     }
 
@@ -474,6 +569,7 @@ impl State {
         // The new generation drops all loads in flight, so start them again.
         self.next_generation();
         self.refresh = true;
+        self.art_wanted = true;
         let view = self.view;
         if view == View::Lyrics || matches!(self.lyrics, Load::Loading) {
             self.lyrics = Load::Idle;
@@ -483,6 +579,9 @@ impl State {
         }
         if view == View::Artist || matches!(self.artist, Load::Loading) {
             self.artist = Load::Idle;
+        }
+        if view == View::Artist {
+            self.photo.reload();
         }
     }
 
@@ -497,6 +596,105 @@ impl State {
         let s = &mut self.scroll[self.view.index()];
         *s = s.saturating_add_signed(delta);
     }
+}
+
+/// Finds the handle of a player from the watch.
+fn find_player(client: &Client, id: &str) -> nowplaying::Result<Option<Player>> {
+    // An identifier is the app, with `#2` and so on for later sessions.
+    // A watch can number the sessions of one app in another order, so
+    // the only session of the same app also matches. Never fall back to
+    // another app: on macOS, the current player can be another app.
+    let app = id.split('#').next().unwrap_or(id);
+    let mut same_app: Vec<Player> = Vec::new();
+    for p in client.players()? {
+        if p.id() == id {
+            return Ok(Some(p));
+        }
+        if p.app() == app {
+            same_app.push(p);
+        }
+    }
+    Ok((same_app.len() == 1).then(|| same_app.remove(0)))
+}
+
+/// Loads the artwork of the track: from the player `id`, else from the
+/// web. Only the images that Lyvu downloads go in the cache.
+///
+/// This runs on a worker thread with its own client, because a call to the
+/// player can be slow, and the main thread keeps its client for commands.
+fn load_art(
+    id: &str,
+    track: &Track,
+    refresh: bool,
+    cache: impl Fn(String) -> cache::Writer,
+) -> Result<Option<images::Art>, String> {
+    let decode = |data: &[u8]| images::decode(data, images::COVER);
+    let download = |key: String, url: &dyn Fn() -> Result<Option<String>, String>| {
+        let cache = cache(key);
+        if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
+            return Ok(Some(art));
+        }
+        let Some(url) = url()? else {
+            return Ok(None);
+        };
+        let data = net::download(&url)?;
+        let art = decode(&data)?;
+        cache.store_bytes(&data);
+        Ok(Some(art))
+    };
+    // When the player has no artwork, or it fails, try the web.
+    let artwork = Client::new()
+        .and_then(|c| find_player(&c, id))
+        .and_then(|p| p.map_or(Ok(None), |p| p.artwork()))
+        .ok()
+        .flatten();
+    let from_player = match artwork {
+        Some(Artwork::Bytes { data, .. }) => decode(&data).ok(),
+        Some(Artwork::Url(url)) if url.starts_with("http://") || url.starts_with("https://") => {
+            download(url.clone(), &|| Ok(Some(url.clone())))
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    match from_player {
+        Some(art) => Ok(Some(art)),
+        None => {
+            let key = format!("{}\n{}", track.artist, track.title).to_lowercase();
+            download(key, &|| net::artwork_url(track))
+        }
+    }
+}
+
+/// Loads the photo of the artist: from the cache, else from Wikidata, else
+/// from Deezer. Wikidata comes first, but a source that has no photo, or
+/// whose image fails, gives the turn to the next one.
+fn load_photo(
+    artist: &str,
+    refresh: bool,
+    cache: &cache::Writer,
+) -> Result<Option<images::Art>, String> {
+    let decode = |data: &[u8]| images::decode(data, images::PHOTO);
+    if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
+        return Ok(Some(art));
+    }
+    let mut error = None;
+    for find in [net::wikidata_photo as fn(&str) -> _, net::deezer_photo] {
+        let found = find(artist).and_then(|url| {
+            let Some(url) = url else { return Ok(None) };
+            let data = net::download(&url)?;
+            decode(&data).map(|art| Some((data, art)))
+        });
+        match found {
+            Ok(Some((data, art))) => {
+                cache.store_bytes(&data);
+                return Ok(Some(art));
+            }
+            Ok(None) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    error.map_or(Ok(None), Err)
 }
 
 fn spawn(
@@ -591,7 +789,7 @@ impl App {
                 }
             }
         }
-        let result = match self.find_player(&id) {
+        let result = match find_player(&self.client, &id) {
             Ok(Some(p)) => run(&self.player.insert((id, p)).1),
             Ok(None) => {
                 return self
@@ -603,25 +801,6 @@ impl App {
         if let Err(err) = result {
             self.state.say(format!("Cannot {name}: {err}"));
         }
-    }
-
-    /// Finds the handle of a player from the watch.
-    fn find_player(&self, id: &str) -> nowplaying::Result<Option<Player>> {
-        // An identifier is the app, with `#2` and so on for later sessions.
-        // A watch can number the sessions of one app in another order, so
-        // the only session of the same app also matches. Never fall back to
-        // another app: on macOS, the current player can be another app.
-        let app = id.split('#').next().unwrap_or(id);
-        let mut same_app: Vec<Player> = Vec::new();
-        for p in self.client.players()? {
-            if p.id() == id {
-                return Ok(Some(p));
-            }
-            if p.app() == app {
-                same_app.push(p);
-            }
-        }
-        Ok((same_app.len() == 1).then(|| same_app.remove(0)))
     }
 
     /// Sends pause or play for the known state. The toggle command makes
@@ -686,6 +865,12 @@ impl App {
 
     /// Returns `false` to quit.
     fn on_event(&mut self, event: Event, height: u16) -> bool {
+        if self.state.graphics.take(&event) {
+            return true;
+        }
+        if self.state.expanded {
+            return self.on_expanded_event(event);
+        }
         match event {
             Event::KeyPress(key) => return self.on_key(&key, height),
             Event::MouseWheel(m) => {
@@ -726,6 +911,19 @@ impl App {
         true
     }
 
+    /// While the artwork shows large, a click, Esc, or `q` closes it, and
+    /// other events do nothing.
+    fn on_expanded_event(&mut self, event: Event) -> bool {
+        match event {
+            Event::KeyPress(key) if key.matches("ctrl+c") => return false,
+            Event::KeyPress(key) if key.matches_any(["q", "escape"]) => self.state.expanded = false,
+            Event::MouseClick(_) => self.state.expanded = false,
+            Event::MouseMove(m) => self.state.hover = Some((m.x, m.y)),
+            _ => {}
+        }
+        true
+    }
+
     fn act(&mut self, action: Action, x: u16) {
         match action {
             Action::Line(i) => {
@@ -758,6 +956,7 @@ impl App {
                 }
             }
             Action::Follow => self.state.follow = true,
+            Action::Art => self.state.expanded = true,
             Action::Open(url) => {
                 if let Err(err) = open_url(&url) {
                     self.state.say(format!("Cannot open {url}: {err}"));
@@ -791,7 +990,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: &Key, height: u16) -> bool {
-        let page = height.saturating_sub(4).max(1) as isize;
+        let page = ui::body(&self.state, height).1.max(1) as isize;
         let s = &mut self.state;
         if key.matches_any(["q", "ctrl+c"]) {
             return false;
@@ -942,9 +1141,53 @@ fn open_url(url: &str) -> io::Result<()> {
         .map(drop)
 }
 
+/// The cell size when the terminal does not give its size in pixels. Cells
+/// are about twice as high as they are wide.
+const CELL: (u16, u16) = (1, 2);
+
+/// The size of a cell in pixels, from the window size. It is `None` when
+/// the terminal does not give the window size in pixels.
+fn cell_size(program: &StdioProgram) -> Option<(u16, u16)> {
+    program
+        .get_window_size()
+        .ok()
+        .and_then(|w| w.estimated_cell_pixel_size())
+        .map(|c| (c.width, c.height))
+}
+
+/// The size of a cell in pixels, from a window of `pixels` and `cells`.
+fn cell_from(pixels: (u16, u16), cells: (u16, u16)) -> Option<(u16, u16)> {
+    let (w, h) = (
+        pixels.0.checked_div(cells.0)?,
+        pixels.1.checked_div(cells.1)?,
+    );
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn fail(message: &str) -> ! {
     eprintln!("lyvu: {message}");
     std::process::exit(1);
+}
+
+/// Waits for the replies to the graphics query, so that they do not go to
+/// the shell after Lyvu stops. Then deletes the kitty image.
+fn quit(program: &mut StdioProgram, graphics: &mut images::Graphics) -> io::Result<()> {
+    // A terminal answers in some milliseconds. The limit is for a terminal
+    // that does not answer at all.
+    let end = Instant::now() + Duration::from_secs(1);
+    while graphics.querying {
+        let Some(left) = end.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if let Some(event) = program.read_event_timeout(left)? {
+            graphics.take(&event);
+        }
+    }
+    if graphics.kitty {
+        images::delete(program.screen_mut())?;
+        program.screen_mut().flush()?;
+    }
+    Ok(())
 }
 
 fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
@@ -970,11 +1213,26 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
         program.enter_alt_screen()?;
         program.hide_cursor()?;
         program.enable_focus_events()?;
+        // The replies come as events. Until then, the artwork uses half
+        // blocks and the default cell size. The pixel size request goes
+        // before the graphics query, which waits for the last reply.
+        match cell_size(&program) {
+            Some(cell) => app.state.cell = cell,
+            None => program.screen_mut().write_all(REQUEST_WINDOW_PIXEL_SIZE)?,
+        }
+        app.state.graphics.query(program.screen_mut())?;
         let mut title = String::new();
         let mut hand = false;
         loop {
             app.poll();
             ui::draw(&mut app.state, program.screen_mut());
+            // The kitty commands of the frame go out before it.
+            for art in [&mut app.state.art, &mut app.state.photo.art]
+                .into_iter()
+                .flatten()
+            {
+                program.screen_mut().write_all(&art.take_output())?;
+            }
             program.screen_mut().render()?;
 
             // Like Lyvi, the terminal title is the header.
@@ -1006,12 +1264,29 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
                 continue;
             };
             loop {
-                if let Event::Resize(_) = event {
-                    program.autoresize()?;
+                match event {
+                    Event::Resize(_) => {
+                        program.autoresize()?;
+                        match cell_size(&program) {
+                            Some(cell) => app.state.cell = cell,
+                            None => {
+                                program.request_window_pixel_size()?;
+                                app.state.graphics.fence(program.screen_mut())?;
+                            }
+                        }
+                    }
+                    Event::WindowPixelSize(px) => {
+                        let screen = program.screen();
+                        let cells = (screen.width(), screen.height());
+                        if let Some(cell) = cell_from((px.width, px.height), cells) {
+                            app.state.cell = cell;
+                        }
+                    }
+                    _ => {}
                 }
                 let height = program.screen().height();
                 if !app.on_event(event, height) {
-                    return Ok(());
+                    return quit(&mut program, &mut app.state.graphics);
                 }
                 match program.try_read_event()? {
                     Some(next) => event = next,
@@ -1022,4 +1297,33 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
     })();
     let finish = program.finish();
     result.and(finish)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gives_the_cell_size_from_the_window_pixels() {
+        assert_eq!(cell_from((800, 480), (100, 24)), Some((8, 20)));
+        // A terminal that does not know its pixel size can answer zeros.
+        assert_eq!(cell_from((0, 0), (100, 24)), None);
+        assert_eq!(cell_from((800, 480), (0, 0)), None);
+    }
+
+    #[test]
+    fn the_photo_loads_again_only_for_another_artist() {
+        let mut photo = Photo::default();
+        photo.follow("Queen");
+        assert!(std::mem::take(&mut photo.wanted));
+        let generation = photo.generation();
+        photo.art = Some(images::test_art(images::PHOTO, image::RgbImage::new(1, 1)));
+        photo.follow("QUEEN");
+        assert!(!photo.wanted && photo.art.is_some());
+        assert_eq!(photo.generation(), generation);
+        photo.follow("Supertramp");
+        assert!(photo.wanted && photo.art.is_none());
+        photo.follow("");
+        assert!(!photo.wanted);
+    }
 }

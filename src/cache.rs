@@ -1,6 +1,7 @@
-//! A disk cache for lyrics, song, and artist details.
+//! A disk cache for lyrics, song, and artist details, and images.
 //!
-//! Each entry is a JSON file in the user cache directory. Only results that
+//! Each entry is a JSON file in the user cache directory. An image entry
+//! is the image file as it was downloaded. Only results that
 //! were found go in the cache. An entry does not expire: `r` loads it again.
 //! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
 //! the cache does not grow without limit.
@@ -67,6 +68,22 @@ impl Writer {
             store(self.kind, &self.key, value, complete);
         }
     }
+
+    /// Reads a file entry, such as an image.
+    pub fn load_bytes(&self) -> Option<Vec<u8>> {
+        let path = path(self.kind, &self.key, "bin")?;
+        let data = fs::read(&path).ok()?;
+        touch(&path);
+        Some(data)
+    }
+
+    pub fn store_bytes(&self, data: &[u8]) {
+        if self.current.load(Ordering::Relaxed) == self.generation
+            && let Some(path) = path(self.kind, &self.key, "bin")
+        {
+            write(&path, data);
+        }
+    }
 }
 
 /// The key of a track: its artist, title, album, and length in seconds.
@@ -81,15 +98,12 @@ pub fn track_key(track: &Track) -> String {
 }
 
 fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<Cached<T>> {
-    let path = path(kind, key)?;
+    let path = path(kind, key, "json")?;
     let entry: Entry<T> = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
     if entry.key != key {
         return None;
     }
-    // The time of the file tells when the entry was used last.
-    if let Ok(file) = fs::File::options().append(true).open(&path) {
-        let _ = file.set_modified(SystemTime::now());
-    }
+    touch(&path);
     Some(Cached {
         value: entry.value,
         complete: entry.complete,
@@ -98,7 +112,7 @@ fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<Cached<T>> {
 
 /// Writes an entry. A cache that cannot be written is not an error.
 fn store<T: Serialize>(kind: &str, key: &str, value: &T, complete: bool) {
-    let Some(path) = path(kind, key) else {
+    let Some(path) = path(kind, key, "json") else {
         return;
     };
     let entry = Entry {
@@ -106,9 +120,19 @@ fn store<T: Serialize>(kind: &str, key: &str, value: &T, complete: bool) {
         complete,
         value,
     };
-    let Ok(json) = serde_json::to_vec(&entry) else {
-        return;
-    };
+    if let Ok(json) = serde_json::to_vec(&entry) {
+        write(&path, &json);
+    }
+}
+
+/// The time of the file tells when the entry was used last.
+fn touch(path: &Path) {
+    if let Ok(file) = fs::File::options().append(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+}
+
+fn write(path: &Path, data: &[u8]) {
     // Write a new file, then move it, so that a reader never sees a part.
     // Each write has its own file, because two threads can write one key.
     static WRITES: AtomicU64 = AtomicU64::new(0);
@@ -118,8 +142,8 @@ fn store<T: Serialize>(kind: &str, key: &str, value: &T, complete: bool) {
         .parent()
         .map(fs::create_dir_all)
         .transpose()
-        .and_then(|_| fs::write(&tmp, json))
-        .and_then(|_| fs::rename(&tmp, &path))
+        .and_then(|_| fs::write(&tmp, data))
+        .and_then(|_| fs::rename(&tmp, path))
         .inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         });
@@ -151,12 +175,12 @@ fn prune_dir(dir: &Path, before: SystemTime) {
     }
 }
 
-fn path(kind: &str, key: &str) -> Option<PathBuf> {
+fn path(kind: &str, key: &str, ext: &str) -> Option<PathBuf> {
     Some(
         root()?
             .join(VERSION)
             .join(kind)
-            .join(format!("{:016x}.json", fnv1a(key))),
+            .join(format!("{:016x}.{ext}", fnv1a(key))),
     )
 }
 

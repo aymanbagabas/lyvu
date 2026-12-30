@@ -4,6 +4,8 @@
 //! - Song and artist facts: Wikidata. MusicBrainz fills the gaps later, in
 //!   the background, because it is slow and often busy.
 //! - Stories and biographies: Wikipedia, through the Wikidata site links.
+//! - Album artwork: the iTunes Search API.
+//! - Artist photos: Wikidata (P18), then Deezer.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -456,6 +458,116 @@ fn find_artist(name: &str) -> Result<Option<Value>> {
         "labels|descriptions|claims|sitelinks",
     )?;
     Ok(full.remove(id))
+}
+
+// -- Artwork ----------------------------------------------------------------
+
+/// The largest image that Lyvu downloads, in bytes.
+const MAX_IMAGE: u64 = 10 << 20;
+
+/// Finds the cover of the track with the iTunes Search API. A hit counts
+/// only when its title and its first artist are those of the track, and a
+/// hit on the album of the track wins.
+pub fn artwork_url(track: &Track) -> Result<Option<String>> {
+    let title = clean_title(&track.title);
+    let artist = first_artist(&track.artist);
+    let term = format!("{artist} {title}");
+    let query = [("term", term.trim()), ("entity", "song"), ("limit", "10")];
+    let found = get_json("https://itunes.apple.com/search", &query)?.unwrap_or_default();
+    let hits: Vec<&Value> = found["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            same(&clean_title(&text(&r["trackName"])), &title)
+                && (artist.is_empty() || same(first_artist(&text(&r["artistName"])), artist))
+        })
+        .collect();
+    let album = track.album.as_deref().map(clean_title).unwrap_or_default();
+    let best = hits
+        .iter()
+        .find(|r| same(&clean_title(&text(&r["collectionName"])), &album))
+        .or(hits.first());
+    // The address gives the size, and the service makes other sizes.
+    Ok(best
+        .and_then(|r| r["artworkUrl100"].as_str())
+        .map(|url| url.replace("100x100", "300x300")))
+}
+
+/// Finds a photo of the artist in Wikidata (P18), as an address on
+/// Wikimedia Commons.
+pub fn wikidata_photo(artist: &str) -> Result<Option<String>> {
+    let first = first_artist(artist);
+    let mut found = find_artist(artist)?;
+    if found.is_none() && first != artist {
+        found = find_artist(first)?;
+    }
+    // A statement with the preferred rank comes first.
+    let file = found.as_ref().and_then(|a| {
+        claims(a, "P18")
+            .min_by_key(|c| c["rank"] != "preferred")
+            .and_then(|c| c["mainsnak"]["datavalue"]["value"].as_str())
+            .map(str::to_owned)
+    });
+    Ok(file.map(|f| {
+        let name: String = f
+            .replace(' ', "_")
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
+        format!("https://commons.wikimedia.org/wiki/Special:FilePath/{name}?width=500")
+    }))
+}
+
+/// Finds a photo of the artist on Deezer.
+pub fn deezer_photo(artist: &str) -> Result<Option<String>> {
+    let first = first_artist(artist);
+    let names = if first == artist {
+        vec![artist]
+    } else {
+        vec![artist, first]
+    };
+    for name in names {
+        let query = [("q", name), ("limit", "5")];
+        let found = get_json("https://api.deezer.com/search/artist", &query)?;
+        if let Some(url) = found.and_then(|f| deezer_pick(&f, name)) {
+            return Ok(Some(url));
+        }
+    }
+    Ok(None)
+}
+
+/// The photo of the first artist with the name in a Deezer search. For an
+/// artist without a photo, Deezer gives a picture address with an empty
+/// hash, such as `/images/artist//500x500-...`.
+fn deezer_pick(found: &Value, name: &str) -> Option<String> {
+    let hit = found["data"]
+        .as_array()?
+        .iter()
+        .find(|a| same(&text(&a["name"]), name))?;
+    ["picture_big", "picture_xl"]
+        .iter()
+        .filter_map(|k| hit[*k].as_str())
+        .find(|url| !url.contains("/artist//"))
+        .map(str::to_owned)
+}
+
+pub fn download(url: &str) -> Result<Vec<u8>> {
+    let mut resp = agent().get(url).call().map_err(|e| e.to_string())?;
+    match resp.status().as_u16() {
+        200 => resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_IMAGE)
+            .read_to_vec()
+            .map_err(|e| e.to_string()),
+        code => Err(format!("{url} returned HTTP {code}")),
+    }
 }
 
 // -- Wikidata ---------------------------------------------------------------
@@ -1293,6 +1405,29 @@ mod tests {
         ];
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(serde_json::from_str::<Doc>(&json).unwrap(), doc);
+    }
+
+    #[test]
+    fn picks_a_deezer_photo_of_the_same_artist() {
+        let found = serde_json::json!({"data": [
+            {"name": "Simon", "picture_big": "https://x/images/artist/aa/500x500.jpg"},
+            {"name": "Simon & Garfunkel",
+             "picture_big": "https://x/images/artist//500x500.jpg",
+             "picture_xl": "https://x/images/artist//1000x1000.jpg"},
+            {"name": "The Alan Parsons Project",
+             "picture_xl": "https://x/images/artist/bb/1000x1000.jpg"},
+        ]});
+        // A placeholder is no photo.
+        assert_eq!(deezer_pick(&found, "simon & garfunkel"), None);
+        assert_eq!(
+            deezer_pick(&found, "The Alan-Parsons Project").as_deref(),
+            Some("https://x/images/artist/bb/1000x1000.jpg")
+        );
+        assert_eq!(deezer_pick(&found, "Garfunkel"), None);
+        assert_eq!(
+            deezer_pick(&serde_json::json!({"error": {}}), "Simon"),
+            None
+        );
     }
 
     #[test]

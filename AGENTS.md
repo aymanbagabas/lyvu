@@ -13,8 +13,9 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
-| `src/net.rs` | Web lookups: lyrics from LRCLIB, and song and artist details from Wikidata, Wikipedia, and MusicBrainz. |
-| `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, and MusicBrainz, album artwork from iTunes Search, and artist photos from Wikidata and Deezer. |
+| `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files, and of downloaded images, as image files. |
+| `src/images.rs` | The album artwork and the artist photo in cells: decoding, half blocks, kitty Unicode placeholders and placements, and the kitty graphics query. |
 
 - [nowplaying](https://github.com/aymanbagabas/nowplaying) (`nowplaying-rs`,
   lib name `nowplaying`) detects and controls the players. Lyvu polls its
@@ -115,8 +116,8 @@ Lyvu sends playback commands to real players.
 
 ## Interface
 
-- Keep the Lyvi layout: a bold `Artist - Title` header and a blank line at
-  the top, the text with a one-column margin, then the progress bar and the
+- Keep the Lyvi layout: a two-line header (the title in bold, then the
+  artist) at the top, the text with a one-column margin, then the progress bar and the
   status bar. These four rows stay in place, and only the text scrolls. `h`
   hides them.
 - Lyrics lines that are sung are regular, and lines to come are faint. The

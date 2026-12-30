@@ -1,15 +1,22 @@
-//! Drawing, in the layout of the old Lyvi: one column of text with a bold
-//! `Artist - Title` header that scrolls with it, and a status bar at the
-//! bottom with the view name and the scroll position. Lyvu adds playback
-//! buttons and the time at the left of the status bar.
+//! Drawing, in the layout of the old Lyvi: one column of text under a
+//! two-line header with the title in bold and the artist, and a status bar
+//! at the bottom with the view name and the scroll position. Lyvu adds
+//! playback buttons and the time at the left of the status bar.
+//!
+//! The album artwork shows at the left of the header in the lyrics view,
+//! and at the top of the song view. A click on the header artwork shows it
+//! large over the screen. The artist photo shows at the top of the artist
+//! view.
 //!
 //! Each clickable part adds a [`Target`] while it is drawn, so the mouse
 //! acts on what the last frame showed.
 
 use nowplaying::PlaybackStatus;
+use uncurses::cell::Cell;
 use uncurses::style::{AttrFlags, Style};
 use uncurses::text::TextSurface;
 
+use crate::images::{self, Place};
 use crate::lrc::Lyrics;
 use crate::net::{Block, Doc, clock};
 use crate::{Action, KEYS, Load, MOUSE, State, Target, View, offset_label};
@@ -34,6 +41,42 @@ pub fn header(state: &State) -> String {
     }
 }
 
+/// The first row and the number of rows of the text, on a screen `h` rows
+/// high. The header stays at the top, and the progress bar and the status
+/// bar stay at the bottom. The text scrolls between them. In the lyrics
+/// view, an empty line goes under the two header lines.
+pub fn body(state: &State, h: u16) -> (u16, u16) {
+    if !state.bars || h <= 4 {
+        (0, h)
+    } else if state.view == View::Lyrics && h > 5 {
+        (3, h - 5)
+    } else {
+        (2, h - 4)
+    }
+}
+
+/// Draws the header at column `x`. The lyrics view has two lines: the title
+/// in bold, then the artist in faint. The song view shows only the title, and the
+/// artist view only the artist.
+fn header_lines<S: TextSurface>(state: &State, s: &mut S, x: u16, width: u16) {
+    let or_na = |t: &str| {
+        if t.is_empty() {
+            "N/A".to_owned()
+        } else {
+            t.to_owned()
+        }
+    };
+    let (first, second) = match (&state.track, state.view) {
+        (None, View::Lyrics) => ("N/A".to_owned(), "N/A".to_owned()),
+        (None, _) => ("N/A".to_owned(), String::new()),
+        (Some(t), View::Lyrics) => (or_na(&t.title), or_na(&t.artist)),
+        (Some(t), View::Song) => (or_na(&t.title), String::new()),
+        (Some(t), View::Artist) => (or_na(&t.artist), String::new()),
+    };
+    put(s, x, 0, width, &first, Style::new().bold());
+    put(s, x, 1, width, &second, Style::new().faint());
+}
+
 /// One row of the text, which can act on a click.
 struct Row {
     text: String,
@@ -47,6 +90,8 @@ struct Row {
     /// The width of plain text at the start, before the text that the
     /// action belongs to.
     lead: u16,
+    /// The row of the artwork that the row shows, instead of text.
+    art: Option<u16>,
 }
 
 impl Row {
@@ -58,6 +103,7 @@ impl Row {
             action: None,
             sung: None,
             lead: 0,
+            art: None,
         }
     }
 }
@@ -75,22 +121,50 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
     }
     // Lyvi pads the text by one column on each side.
     let width = w - 2;
-    // The header and a blank line stay at the top, and the progress bar and
-    // the status bar stay at the bottom. The text scrolls between them.
     let bars = state.bars && h > 4;
-    let (top, height) = if bars { (2, h - 4) } else { (0, h) };
-    if bars {
-        put(s, 1, 0, width, &header(state), Style::new().bold());
+    let (top, height) = body(state, h);
+    // The header artwork needs room for some text after it.
+    let kitty = state.graphics.kitty;
+    // Only the lyrics view has the header artwork. The song view shows it
+    // large in the body.
+    let header_art = bars && w >= 24 && state.view == View::Lyrics;
+    match &mut state.art {
+        Some(art) if header_art => {
+            art.draw(s, kitty, Place::Header, (1, 0), images::HEADER);
+            let (cols, rows) = images::HEADER;
+            for y in 0..rows {
+                target(state, 1, y, cols, Action::Art);
+            }
+            header_lines(state, s, cols + 2, width - cols - 1);
+        }
+        _ if bars => header_lines(state, s, 1, width),
+        _ => {}
     }
 
     let mut rows = Vec::new();
     let mut current = None;
+    let cell = state.cell;
+    // The song view starts with the album artwork, and the artist view with
+    // the artist photo.
+    let art_size = top_art(state).and_then(|(a, _)| images::song_size(width, a.ratio(cell)));
+    let art_rows = |rows: &mut Vec<Row>| {
+        if let Some((_, n)) = art_size {
+            rows.extend((0..n).map(|r| Row {
+                art: Some(r),
+                ..Row::new("", Style::new())
+            }));
+            rows.push(Row::new("", Style::new()));
+        }
+    };
     if state.status.is_none() || state.track.is_none() {
         rows.push(Row::new("Not playing", Style::new()));
     } else {
         match state.view {
             View::Lyrics => current = lyrics(state, s, width, &mut rows),
-            View::Song => document(s, width, &state.song, "No song info found", &mut rows),
+            View::Song => {
+                art_rows(&mut rows);
+                document(s, width, &state.song, "No song info found", &mut rows);
+            }
             View::Artist => {
                 // No artist shows the "not found" text, as an empty failure.
                 let artist = match &state.artist {
@@ -100,6 +174,7 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
                     Load::Loading => Load::Loading,
                     Load::Failed(e) => Load::Failed(e.clone()),
                 };
+                art_rows(&mut rows);
                 document(s, width, &artist, "No artist info found", &mut rows);
             }
         }
@@ -119,6 +194,12 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
 
     for (n, row) in rows.iter().skip(scroll).take(height as usize).enumerate() {
         let (x, y) = (1 + row.indent, top + n as u16);
+        if let (Some(r), Some(size)) = (row.art, art_size) {
+            if let Some((art, place)) = top_art(state) {
+                art.draw_row(s, kitty, place, (x, y), size, r);
+            }
+            continue;
+        }
         let text = fit(s, &row.text, width - row.indent);
         let mut style = row.style;
         let mut hot = false;
@@ -159,6 +240,40 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
         };
         progress(state, s, w, h - 2);
         statusbar(state, s, w, h - 1, &pos);
+    }
+
+    if state.expanded {
+        // Nothing under the large artwork acts on the mouse.
+        state.targets.clear();
+        blur(s, w, h);
+        if let Some(art) = &mut state.art
+            && let Some((at, size)) = images::expanded(0, top, w, height, art.ratio(cell))
+        {
+            art.draw(s, kitty, Place::Expanded, at, size);
+        }
+    }
+}
+
+/// The artwork at the top of the view, and its place.
+fn top_art(state: &mut State) -> Option<(&mut images::Art, Place)> {
+    match state.view {
+        View::Lyrics => None,
+        View::Song => state.art.as_mut().map(|a| (a, Place::Song)),
+        View::Artist => state.photo.art.as_mut().map(|a| (a, Place::Artist)),
+    }
+}
+
+/// Makes the screen faint and without colors, and removes the artwork.
+fn blur<S: TextSurface>(s: &mut S, w: u16, h: u16) {
+    for y in 0..h {
+        for x in 0..w {
+            if let Some(cell) = s.cell_mut((x, y).into()) {
+                if cell.content() == "▀" || images::is_placeholder(cell.content()) {
+                    *cell = Cell::new(" ", 1);
+                }
+                cell.set_style(Style::new().faint());
+            }
+        }
     }
 }
 
@@ -539,7 +654,128 @@ fn wrap<S: TextSurface>(s: &S, text: &str, width: u16) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_after;
+    use super::*;
+    use uncurses::buffer::Surface;
+    use uncurses::color::{Color, Profile};
+    use uncurses::screen::Screen;
+
+    /// Draws a screen of 40×10 cells, and returns it with its output.
+    fn render(state: &mut State) -> (Screen<Vec<u8>>, String) {
+        let mut screen = Screen::new(Vec::new(), (40, 10));
+        screen.set_color_profile(Profile::TrueColor);
+        draw(state, &mut screen);
+        screen.render().unwrap();
+        let out = String::from_utf8(screen.writer().clone()).unwrap();
+        (screen, out)
+    }
+
+    fn text(screen: &Screen<Vec<u8>>, y: u16) -> String {
+        (0..40)
+            .map(|x| screen.cell((x, y).into()).unwrap().content().to_owned())
+            .collect()
+    }
+
+    fn state(kitty: bool) -> State {
+        let mut state = State::new(None, std::sync::mpsc::channel().0);
+        let image = image::RgbImage::from_fn(4, 4, |x, y| image::Rgb([x as u8, y as u8, 9]));
+        state.art = Some(images::test_art(images::COVER, image));
+        state.graphics.kitty = kitty;
+        state
+    }
+
+    #[test]
+    fn the_header_moves_right_of_the_half_block_artwork() {
+        let (screen, _) = render(&mut state(false));
+        // With no track, the title and the artist are N/A.
+        assert!(text(&screen, 0).starts_with(" ▀▀▀▀ N/A"));
+        assert!(text(&screen, 1).starts_with(" ▀▀▀▀ N/A"));
+        let style = screen.cell((2, 1).into()).unwrap().style();
+        assert_eq!(style.fg, Some(Color::Rgb(1, 2, 9)));
+        assert_eq!(style.bg, Some(Color::Rgb(1, 3, 9)));
+
+        let mut state = state(false);
+        state.art = None;
+        let (screen, _) = render(&mut state);
+        assert!(text(&screen, 0).starts_with(" N/A"));
+        assert!(text(&screen, 1).starts_with(" N/A"));
+    }
+
+    #[test]
+    fn a_placeholder_is_one_cell_and_goes_out_as_it_is() {
+        let (screen, out) = render(&mut state(true));
+        let cell = screen.cell((2, 1).into()).unwrap();
+        assert_eq!(cell.content(), "\u{10EEEE}\u{30D}\u{30D}");
+        assert_eq!(cell.width(), 1);
+        assert_eq!(screen.cell((5, 0).into()).unwrap().content(), " ");
+        assert_eq!(screen.cell((6, 0).into()).unwrap().content(), "N");
+        // The image ID is the foreground, and the placement ID the underline
+        // color, without an underline.
+        assert!(
+            out.contains("\x1b[38;5;108;58:5:1m\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{305}\u{30D}")
+        );
+    }
+
+    #[test]
+    fn the_expanded_artwork_hides_the_screen_under_it() {
+        let mut state = state(true);
+        state.expanded = true;
+        let (screen, out) = render(&mut state);
+        assert!(state.targets.is_empty());
+        // The header artwork is gone, and the header is faint.
+        assert!(text(&screen, 0).starts_with("      N/A"));
+        let header = screen.cell((6, 0).into()).unwrap().style();
+        assert!(header.attrs.contains(AttrFlags::FAINT) && !header.attrs.contains(AttrFlags::BOLD));
+        // The lyrics view body is 5 rows from row 3, under the empty line,
+        // so the artwork is 3 rows high.
+        assert_eq!(body(&state, 10), (3, 5));
+        assert_eq!(images::expanded(0, 3, 40, 5, 0.5), Some(((17, 4), (6, 3))));
+        let cell = screen.cell((17, 4).into()).unwrap();
+        assert_eq!(cell.content(), "\u{10EEEE}\u{305}\u{305}");
+        assert_eq!(cell.style().underline_color, Some(Color::Indexed(3)));
+        let commands = state.art.as_mut().unwrap().take_output();
+        let commands = String::from_utf8(commands).unwrap();
+        assert!(commands.ends_with("\x1b_Ga=p,U=1,i=108,p=3,c=6,r=3,q=2\x1b\\"));
+        assert!(out.contains("\x1b[2m"));
+    }
+
+    #[test]
+    fn the_artist_photo_is_the_first_block_of_the_artist_view() {
+        let mut state = state(true);
+        state.view = View::Artist;
+        state.status = Some(Default::default());
+        state.track = Some(crate::net::Track {
+            title: "Bohemian Rhapsody".into(),
+            artist: "Queen".into(),
+            album: None,
+            duration: None,
+        });
+        state.artist = Load::Failed(String::new());
+        // A wide photo, so that it is 38 columns by 2 rows.
+        let photo = image::RgbImage::new(16, 2);
+        state.photo.art = Some(images::test_art(images::PHOTO, photo));
+        let (screen, out) = render(&mut state);
+        assert!(text(&screen, 0).starts_with(" Queen "));
+        assert_eq!(text(&screen, 1).trim(), "");
+        for y in [2, 3] {
+            let cell = screen.cell((1, y).into()).unwrap();
+            assert!(images::is_placeholder(cell.content()));
+            assert_eq!(cell.style().fg, Some(Color::Indexed(images::PHOTO)));
+            assert_eq!(cell.style().underline_color, Some(Color::Indexed(4)));
+            assert!(images::is_placeholder(
+                screen.cell((38, y).into()).unwrap().content()
+            ));
+        }
+        assert_eq!(text(&screen, 4).trim(), "");
+        assert!(text(&screen, 5).starts_with(" No artist info found"));
+        assert!(out.contains(";38;5;109;58:5:4m\u{10EEEE}\u{305}\u{305}"));
+        // Only the photo goes to the terminal: the album artwork does not
+        // show in this view.
+        let photo = state.photo.art.as_mut().unwrap().take_output();
+        let photo = String::from_utf8(photo).unwrap();
+        assert!(photo.starts_with("\x1b_Ga=t,f=100,i=109,q=2,m=0;"));
+        assert!(photo.ends_with("\x1b_Ga=p,U=1,i=109,p=4,c=38,r=2,q=2\x1b\\"));
+        assert!(state.art.as_mut().unwrap().take_output().is_empty());
+    }
 
     #[test]
     fn splits_after_the_sung_characters() {
