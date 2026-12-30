@@ -522,6 +522,9 @@ fn spawn_each(
 
 struct App {
     client: Client,
+    /// The handle of the followed player, kept for its commands, with the
+    /// identifier that the watch gives it.
+    player: Option<(String, Player)>,
     watch: Option<Watch>,
     watch_retry: Instant,
     state: State,
@@ -558,30 +561,36 @@ impl App {
         self.state.load();
     }
 
-    /// Sends a command to the followed player.
-    fn command(&mut self, name: &str, run: impl FnOnce(&Player) -> nowplaying::Result<()>) {
+    /// Sends a command to the followed player. A command that `repeats` gives
+    /// the same result when the player gets it two times.
+    fn command(
+        &mut self,
+        name: &str,
+        repeats: bool,
+        run: impl Fn(&Player) -> nowplaying::Result<()>,
+    ) {
         let Some(id) = self.state.active.clone() else {
             return self.state.say("No player to control.");
         };
-        // An identifier is the app, with `#2` and so on for later sessions.
-        // A watch can number the sessions of one app in another order, so
-        // the only session of the same app also matches. Never fall back to
-        // another app: on macOS, the current player can be another app.
-        let app = id.split('#').next().unwrap_or(&id).to_owned();
-        let player = self.client.players().map(|players| {
-            let mut same_app: Vec<Player> = Vec::new();
-            for p in players {
-                if p.id() == id {
-                    return Some(p);
-                }
-                if p.app() == app {
-                    same_app.push(p);
+        if let Some((kept, p)) = &self.player
+            && *kept == id
+        {
+            // A kept handle can stop working, for example on macOS when the
+            // app starts again. Then get a new handle. Send the command again
+            // only if it repeats: the player can have done it before the
+            // error, and a second `next` skips two tracks.
+            match run(p) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.player = None;
+                    if !repeats {
+                        return self.state.say(format!("Cannot {name}: {err}"));
+                    }
                 }
             }
-            (same_app.len() == 1).then(|| same_app.remove(0))
-        });
-        let result = match player {
-            Ok(Some(p)) => run(&p),
+        }
+        let result = match self.find_player(&id) {
+            Ok(Some(p)) => run(&self.player.insert((id, p)).1),
             Ok(None) => {
                 return self
                     .state
@@ -594,6 +603,25 @@ impl App {
         }
     }
 
+    /// Finds the handle of a player from the watch.
+    fn find_player(&self, id: &str) -> nowplaying::Result<Option<Player>> {
+        // An identifier is the app, with `#2` and so on for later sessions.
+        // A watch can number the sessions of one app in another order, so
+        // the only session of the same app also matches. Never fall back to
+        // another app: on macOS, the current player can be another app.
+        let app = id.split('#').next().unwrap_or(id);
+        let mut same_app: Vec<Player> = Vec::new();
+        for p in self.client.players()? {
+            if p.id() == id {
+                return Ok(Some(p));
+            }
+            if p.app() == app {
+                same_app.push(p);
+            }
+        }
+        Ok((same_app.len() == 1).then(|| same_app.remove(0)))
+    }
+
     /// Sends pause or play for the known state. The toggle command makes
     /// some players, such as QuickTime, jump to another position.
     fn play_pause(&mut self) {
@@ -602,11 +630,11 @@ impl App {
         };
         let caps = status.capabilities;
         match status.playback {
-            PlaybackStatus::Playing if caps.pause => self.command("pause", Player::pause),
+            PlaybackStatus::Playing if caps.pause => self.command("pause", true, Player::pause),
             PlaybackStatus::Paused | PlaybackStatus::Stopped if caps.play => {
-                self.command("play", Player::play)
+                self.command("play", true, Player::play)
             }
-            _ => self.command("play or pause", Player::toggle),
+            _ => self.command("play or pause", false, Player::toggle),
         }
     }
 
@@ -619,7 +647,7 @@ impl App {
         {
             return self.state.say("This player cannot seek.");
         }
-        self.command("seek", |p| p.set_position(to));
+        self.command("seek", true, |p| p.set_position(to));
     }
 
     fn seek_by(&mut self, forward: bool) {
@@ -712,8 +740,8 @@ impl App {
             }
             Action::NextView => self.state.next_view(),
             Action::Toggle => self.play_pause(),
-            Action::Previous => self.command("go to the previous track", Player::previous),
-            Action::Next => self.command("go to the next track", Player::next),
+            Action::Previous => self.command("go to the previous track", false, Player::previous),
+            Action::Next => self.command("go to the next track", false, Player::next),
             Action::Time => {}
             Action::Progress { .. } => {
                 if self
@@ -802,9 +830,9 @@ impl App {
         } else if key.matches("space") {
             self.play_pause();
         } else if key.matches("]") {
-            self.command("go to the next track", Player::next);
+            self.command("go to the next track", false, Player::next);
         } else if key.matches("[") {
-            self.command("go to the previous track", Player::previous);
+            self.command("go to the previous track", false, Player::previous);
         } else if key.matches_any(["+", "="]) {
             self.nudge(true);
         } else if key.matches("-") {
@@ -879,6 +907,7 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut app = App {
         client,
+        player: None,
         watch: Some(watch),
         watch_retry: Instant::now(),
         state: State::new(pinned, tx),
