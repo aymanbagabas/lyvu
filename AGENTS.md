@@ -1,0 +1,103 @@
+# AGENTS.md
+
+Instructions for coding agents that work on this repository.
+
+## Project
+
+Lyvu is a terminal app that shows the lyrics, the story, and the artist of
+the song that plays now, with playback controls. The interface follows the
+old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
+
+| File | What it does |
+|---|---|
+| `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
+| `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
+| `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, and song and artist details from MusicBrainz, Wikidata, and Wikipedia. |
+
+- [nowplaying](https://github.com/aymanbagabas/nowplaying) (`nowplaying-rs`,
+  lib name `nowplaying`) detects and controls the players. Lyvu polls its
+  `Watch` from the event loop, so player events need no extra thread.
+- [uncurses](https://github.com/aymanbagabas/uncurses) draws the screen and
+  reads keys and mouse events.
+- Web lookups run on worker threads. Each result carries a generation
+  number, and the app drops results from an old track or an old reload.
+
+## Build and test
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+- The minimum Rust version is 1.89 (`rust-version` in `Cargo.toml`), because
+  `nowplaying-rs` needs it. Check it with the 1.89 toolchain.
+- `nowplaying-rs` comes from its `v0.1.1` Git tag, because the registry
+  mirror did not have the crate yet. Change it to a crates.io version when
+  the mirror has it.
+
+## Live tests
+
+Lyvu sends playback commands to real players.
+
+- Never press `Space`, `[`, `]`, `←`, or `→`, and never click the playback
+  buttons, the progress bar, or a lyrics line, while a person's player is
+  the current one. Read-only use, such as scrolling, changing views, and
+  moving the mouse, is safe.
+- On macOS, `nowplaying` sees only the system's now playing app. A test
+  player that starts playback takes that place from the person's music app.
+  Ask before you start one, and stop it when you finish.
+- A good macOS test player is a small Swift program that plays a silent file
+  and sets `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`. It can give
+  a title, an artist, and an album. QuickTime gives only the file name, and a
+  title alone finds the wrong lyrics.
+- QuickTime jumps to another position when it gets the toggle command. That
+  is why Lyvu sends `pause` or `play` for the known state.
+- Use `tui-test` to drive Lyvu in a headless terminal. Its `mouse scroll`
+  command reports position (0, 0), so write the SGR mouse sequence with
+  `tui-test write` to test the wheel at a position.
+
+## Web sources
+
+- Send the `User-Agent` in `src/net.rs` with each request. LRCLIB and
+  MusicBrainz require an app name, a version, and a link.
+- MusicBrainz allows one request each second. Its search often answers 503
+  when it is busy, so `musicbrainz()` waits between requests and tries again.
+- LRCLIB gives word times only in the `lyricsfile` field of records with
+  `hasWordSync`. `net::lyrics` prefers word times, then line times, then
+  plain lyrics, and accepts a search result only when its length is within
+  2 seconds of the track.
+
+## Interface
+
+- Keep the Lyvi layout: a bold `Artist - Title` header and a blank line at
+  the top, the text with a one-column margin, then the progress bar and the
+  status bar. These four rows stay in place, and only the text scrolls. `h`
+  hides them.
+- Lyrics lines that are sung are regular, and lines to come are faint. The
+  sung line is bold. With word times, its sung words are bold and the rest
+  is faint.
+- Lyvu adds notes under the lyrics with a `-- ` prefix, in faint text.
+- Mouse support is a priority. Each clickable item adds a `Target` while it
+  is drawn, so the mouse acts on what the last frame showed. Under the mouse,
+  an item is bold, not underlined. Keep the gap between items out of their
+  targets.
+- Keep the button labels as ASCII: `<<`, `|>`, `||`, and `>>`.
+- When you add a key or a mouse action, update `KEYS` or `MOUSE` in
+  `src/main.rs`, which feed the help screen, and the tables in `README.md`.
+
+## Conventions
+
+- Commits use [Conventional Commits](https://www.conventionalcommits.org/),
+  with a scope when one fits: `feat(ui): ...`, `fix(net): ...`,
+  `fix(lrc): ...`, `docs: ...`, `build: ...`. The subject is lowercase and
+  has no final period.
+- Sign off every commit (`git commit -s`).
+- Make one logical change in each commit.
+- Write American English in code, comments, and docs.
+- Add a comment only where the code needs an explanation. Explain why, not
+  what.
+- A new feature is complete only when a user can see it in Lyvu and in
+  `README.md`.
+- Do not add a dependency for something small that the code can do.
