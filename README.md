@@ -1,80 +1,113 @@
-# lyvu
+<h1 align="center">lyvu</h1>
 
-Lyrics, song stories, and artist details for the song that plays now, in
-your terminal. The interface follows the old
-[Lyvi](https://github.com/ok100/lyvi/tree/legacy): one column of text, a
-two-line header with the title in bold and the artist, and a status bar
-with the view and the scroll position. Lyvu adds a progress bar and
-playback buttons.
+<p align="center">
+  Lyrics, song stories, and artist details for the song that plays now, in your terminal.
+</p>
 
-![Lyvu shows the lyrics, the song, and the artist of "Bohemian Rhapsody"](assets/demo.gif)
+<p align="center">
+  <a href="https://github.com/aymanbagabas/lyvu/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/aymanbagabas/lyvu"></a>
+  <a href="https://crates.io/crates/lyvu"><img alt="Crates.io" src="https://img.shields.io/crates/v/lyvu.svg"></a>
+  <a href="https://github.com/aymanbagabas/lyvu/actions/workflows/ci.yml?query=branch%3Amain"><img alt="CI" src="https://github.com/aymanbagabas/lyvu/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="https://www.rust-lang.org"><img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-1.89%2B-orange.svg"></a>
+</p>
 
-- **Player detection and controls:** [nowplaying](https://github.com/aymanbagabas/nowplaying),
-  which reads the native media API of each system: MediaRemote on macOS,
-  MPRIS on Linux and the BSDs, and the system media controls on Windows.
-- **Terminal UI:** [uncurses](https://github.com/aymanbagabas/uncurses).
-- **Lyrics:** [LRCLIB](https://lrclib.net). Synced lyrics follow the song:
-  lines already sung are regular, and lines to come are faint. The sung line
-  is bold. When LRCLIB has word times for the song, the words of the sung
-  line turn bold one by one, and the rest of that line stays faint. Lyvu prefers
-  a record with word times, then one with line times, then plain lyrics.
-- **Song and artist details:** [Wikidata](https://www.wikidata.org) for
-  credits, albums, dates, and band members, and
-  [Wikipedia](https://en.wikipedia.org) for the story of the song and the
-  biography of the artist. [MusicBrainz](https://musicbrainz.org) then adds
-  more credits, genres, and the roles of band members in the background. It
-  is often busy, so the view shows first and does not wait for it.
-- **Artwork:** the album artwork shows at the left of the header in the
-  lyrics view, and large at the top of the song view. Click the header
-  artwork to show it over the screen; a click, `Esc`, or `q` closes it.
-  Lyvu reads the artwork from the player, and else finds it with the
-  [iTunes Search API](https://performance-partners.apple.com/search-api).
-  A photo of the artist shows at the top of the artist view. It comes from
-  Wikidata, and else from [Deezer](https://www.deezer.com). In terminals
-  with the kitty graphics protocol (Unicode placeholders), Lyvu shows the
-  images. In other terminals, it shows their colors with half blocks.
-  Lyvu asks the terminal at start, and changes to the image when the
-  terminal answers.
-- **Short screens:** as the screen gets shorter, the parts that matter
-  least go first: the empty line under the header, the text, the progress
-  bar, then the status bar. On two rows, the mini view shows the header
-  artwork, the title, and the artist, with the time and the playback
-  buttons at the right.
-- **Cache:** Lyvu keeps the lyrics, the details, and the downloaded images
-  that it finds in the user cache directory (`~/Library/Caches/lyvu` on
-  macOS, `$XDG_CACHE_HOME/lyvu` or `~/.cache/lyvu` on Linux, and
-  `%LOCALAPPDATA%\lyvu` on Windows). A cached song loads with no requests.
-  Press `R` to load the view and its images again, and replace their cache
-  entries. Lyvu removes entries that it did not use for 90 days.
+<p align="center">
+  <img src="assets/demo.gif" alt="Lyvu shows the lyrics, the song, and the artist of &quot;Bohemian Rhapsody&quot;" width="501">
+</p>
 
-## Run
+Lyvu finds the song that plays now in your media player. It shows the synced
+lyrics, the story of the song, and the biography of the artist. It also gives
+you playback controls, with the keyboard or the mouse.
+
+## Features
+
+- **Synced lyrics** from [LRCLIB](https://lrclib.net). The sung line is bold.
+  When LRCLIB has word times, the words turn bold one by one.
+- **The story of the song** and **the biography of the artist** from
+  [Wikipedia](https://en.wikipedia.org), with credits, albums, dates, genres,
+  and band members from [Wikidata](https://www.wikidata.org) and
+  [MusicBrainz](https://musicbrainz.org).
+- **Album artwork and artist photos.** Terminals with the kitty graphics
+  protocol show the images. Other terminals show them with half blocks.
+- **Playback controls:** play, pause, previous, next, seek, shuffle, and
+  repeat.
+- **Full mouse support:** click a lyrics line to seek to it, drag the
+  progress bar, click the buttons, the links, and the artwork.
+- **All platforms:** macOS, Linux, the BSDs, and Windows, through
+  [nowplaying](https://github.com/aymanbagabas/nowplaying).
+- **Any screen size:** on a short screen, the parts that matter least go
+  first, down to a two-row mini view.
+- **A cache,** so a song that you played before loads with no requests.
+
+## Installation
+
+With [Homebrew](https://brew.sh):
 
 ```sh
-cargo run --release
-cargo run --release -- --list             # list the players
-cargo run --release -- --player spotify   # follow one player
+brew install aymanbagabas/tap/lyvu
 ```
 
-`--player` follows the first player whose identifier contains the name, in
-any case. `--list` shows the identifiers, and marks the current player with
-`*`. With `--player`, it shows only the players that match the name.
+With [Cargo](https://doc.rust-lang.org/cargo/) (Rust 1.89 or later):
+
+```sh
+cargo install lyvu
+```
+
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which
+downloads a prebuilt binary:
+
+```sh
+cargo binstall lyvu
+```
+
+You can also download a binary for macOS, Linux, or Windows from the
+[releases](https://github.com/aymanbagabas/lyvu/releases).
+
+## Usage
+
+Play a song, then run:
+
+```sh
+lyvu
+```
+
+Lyvu follows the player that plays now. To follow one player, give a part of
+its identifier:
+
+```sh
+lyvu --list             # list the players, with * at the current one
+lyvu --player spotify   # follow the first player whose identifier contains "spotify"
+```
+
+## Views
+
+Press `1`, `2`, or `3`, or click the view name in the status bar.
+
+- **Lyrics:** the lyrics follow the song. Lines that are sung are regular,
+  and lines to come are faint.
+- **Song:** the album artwork, the credits, and the story of the song.
+- **Artist:** a photo, the details, the band members, and the biography of
+  the artist.
 
 ## Keys
 
 | Key | Action |
 |---|---|
-| `a`, `Tab`, `1` `2` `3` | Change the view: lyrics, song, artist |
-| `j` `k`, `↑` `↓`, `g` `G` | Scroll |
+| `1` `2` `3`, `a`, `Tab` | Go to the lyrics, the song, or the artist view |
+| `j` `k`, `↑` `↓` | Scroll |
 | `u` `d`, `Page Up` `Page Down` | Scroll a page up or down |
+| `g` `G` | Go to the top or the bottom |
 | `f` | Follow the sung line again after a scroll |
-| `Space`, `[` `]` | Play or pause, previous or next track |
+| `Space` | Play or pause |
+| `[` `]` | Previous or next track |
+| `←` `→` | Seek 5 seconds |
 | `s` | Turn shuffle on or off |
 | `r` | Repeat: off, the list, or the track |
-| `←` `→` | Seek 5 seconds |
-| `+` `-` | Show the lyrics sooner or later, in steps of 0.25 seconds |
+| `+` `-` | Show the lyrics 0.25 seconds sooner or later |
 | `p` | Follow the next player |
 | `R` | Load the view again, and update the cache |
-| `h` | Show or hide the header, the progress bar, and the status bar |
+| `h` | Show or hide the header and the bars |
 | `?` | Show the help |
 | `q` | Quit |
 
@@ -83,14 +116,30 @@ any case. `--list` shows the identifiers, and marks the current player with
 | Where | Action |
 |---|---|
 | Lyrics line | Click to seek to the line |
-| `<<` `\|>` `>>` | Click for previous, play or pause, next. `\|>` shows `\|\|` while the song plays. |
-| Progress bar | Click or drag to seek. While you drag, the lyrics and the time show the new position |
+| `<<` `\|>` `>>` | Click for previous, play or pause, or next |
+| Progress bar | Click or drag to seek |
 | Time, progress bar | Turn the wheel to seek 5 seconds |
 | View name | Click to go to the next view |
-| Artwork | Click to show it large |
+| Header artwork | Click to show it large. A click, `Esc`, or `q` closes it. |
 | `follow` | Click to follow the sung line again |
 | Link | Click to open it in the browser |
 | Text | Turn the wheel to scroll |
 
-The pointer becomes a hand over a clickable item in terminals that support
-pointer shapes.
+In terminals that support pointer shapes, the pointer becomes a hand over a
+clickable item.
+
+## Credits
+
+- [nowplaying](https://github.com/aymanbagabas/nowplaying) finds and controls
+  the players: MediaRemote on macOS, MPRIS on Linux and the BSDs, and the
+  system media controls on Windows.
+- [uncurses](https://github.com/aymanbagabas/uncurses) draws the terminal
+  interface.
+- [Lyvi](https://github.com/ok100/lyvi/tree/legacy) and
+  [glyr](https://github.com/sahib/glyr) gave the idea.
+- The lyrics, the details, and the images come from LRCLIB, Wikidata,
+  Wikipedia, MusicBrainz, the iTunes Search API, and Deezer.
+
+## License
+
+[MIT](LICENSE)
