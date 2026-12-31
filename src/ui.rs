@@ -25,23 +25,12 @@ use crate::lrc::Lyrics;
 use crate::net::{Block, Doc, clock};
 use crate::{Action, KEYS, Load, MOUSE, State, Target, View, offset_label};
 
-/// The header line, which is also the terminal title.
-pub fn header(state: &State) -> String {
-    let Some(track) = &state.track else {
-        return if state.view == View::Artist {
-            "N/A".into()
-        } else {
-            "N/A - N/A".into()
-        };
-    };
-    let artist = if track.artist.is_empty() {
-        "N/A"
-    } else {
-        &track.artist
-    };
-    match state.view {
-        View::Artist => artist.to_owned(),
-        _ => format!("{artist} - {}", track.title),
+/// The terminal title: the artist and the title, the same in each view.
+pub fn title(state: &State) -> String {
+    let or_na = |t: &str| if t.is_empty() { "N/A" } else { t }.to_owned();
+    match &state.track {
+        Some(t) => format!("{} - {}", or_na(&t.artist), or_na(&t.title)),
+        None => "N/A - N/A".into(),
     }
 }
 

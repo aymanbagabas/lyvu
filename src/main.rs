@@ -1277,8 +1277,7 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
             }
             program.screen_mut().render()?;
 
-            // Like Lyvi, the terminal title is the header.
-            let header = ui::header(&app.state);
+            let header = ui::title(&app.state);
             if header != title {
                 program.set_title(&header)?;
                 title = header;
