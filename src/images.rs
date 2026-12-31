@@ -258,6 +258,12 @@ impl Art {
         self.placed = [None; 4];
     }
 
+    /// Makes the next draw send the image again, after the terminal lost it.
+    #[cfg(unix)]
+    pub fn forget(&mut self) {
+        self.sent = false;
+    }
+
     /// Takes the kitty commands that the last draws made. Send them before
     /// the frame, so that the terminal has the image and the placements
     /// before the placeholders come.

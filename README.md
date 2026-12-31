@@ -152,6 +152,7 @@ Press `1`, `2`, or `3`, or click the view name in the status bar.
 | `R` | Load the view again, and update the cache |
 | `h` | Show or hide the header and the bars |
 | `?` | Show the help |
+| `Ctrl+Z` | Suspend (not on Windows) |
 | `q` | Quit |
 
 ## Mouse

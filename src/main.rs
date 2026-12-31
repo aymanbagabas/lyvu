@@ -59,6 +59,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("R", "Load the view again, and update the cache"),
     ("h", "Show or hide the header and the bars"),
     ("?", "Show or hide this help"),
+    #[cfg(unix)]
+    ("Ctrl+Z", "Suspend"),
     ("q", "Quit"),
 ];
 
@@ -298,6 +300,11 @@ impl State {
     pub fn lyrics_position(&self) -> Option<Duration> {
         let pos = self.shown_position()?.as_millis() as i64;
         Some(Duration::from_millis((pos + self.offset_ms).max(0) as u64))
+    }
+
+    /// The album artwork and the artist photo that are loaded.
+    fn arts(&mut self) -> impl Iterator<Item = &mut images::Art> {
+        [&mut self.art, &mut self.photo.art].into_iter().flatten()
     }
 
     /// The target under the point, if any.
@@ -1263,6 +1270,35 @@ fn quit(program: &mut StdioProgram, app: &mut App) -> io::Result<()> {
             app.take_fence(&event);
         }
     }
+    delete_images(program, app)
+}
+
+/// Sets the cell size from the terminal, or asks the terminal for it.
+fn update_cell(program: &mut StdioProgram, app: &mut App) -> io::Result<()> {
+    match cell_size(program) {
+        Some(cell) => app.state.cell = cell,
+        None => {
+            program.request_window_pixel_size()?;
+            app.fence(program.screen_mut())?;
+        }
+    }
+    Ok(())
+}
+
+/// Gives the terminal back to the shell until the user brings Lyvu back to
+/// the foreground, as Ctrl+Z does in a shell. The resume sends the title,
+/// the modes, and the screen again, and the next draws send the images.
+#[cfg(unix)]
+fn suspend(program: &mut StdioProgram, app: &mut App) -> io::Result<()> {
+    delete_images(program, app)?;
+    program.suspend()?;
+    program.resume()?;
+    app.state.arts().for_each(images::Art::forget);
+    Ok(())
+}
+
+/// Deletes the kitty images, so that the terminal frees their data.
+fn delete_images(program: &mut StdioProgram, app: &App) -> io::Result<()> {
     if app.state.kitty {
         images::delete(program.screen_mut())?;
         program.screen_mut().flush()?;
@@ -1317,10 +1353,7 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
             app.poll();
             ui::draw(&mut app.state, program.screen_mut());
             // The kitty commands of the frame go out before it.
-            for art in [&mut app.state.art, &mut app.state.photo.art]
-                .into_iter()
-                .flatten()
-            {
+            for art in app.state.arts() {
                 program.screen_mut().write_all(&art.take_output())?;
             }
             program.screen_mut().render()?;
@@ -1356,13 +1389,13 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
                 match event {
                     Event::Resize(_) => {
                         program.autoresize()?;
-                        match cell_size(&program) {
-                            Some(cell) => app.state.cell = cell,
-                            None => {
-                                program.request_window_pixel_size()?;
-                                app.fence(program.screen_mut())?;
-                            }
-                        }
+                        update_cell(&mut program, &mut app)?;
+                    }
+                    #[cfg(unix)]
+                    Event::KeyPress(ref key) if key.matches("ctrl+z") => {
+                        suspend(&mut program, &mut app)?;
+                        // The terminal can have a new size after it.
+                        update_cell(&mut program, &mut app)?;
                     }
                     Event::WindowPixelSize(px) => {
                         let screen = program.screen();
