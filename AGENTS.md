@@ -13,7 +13,7 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
-| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, MusicBrainz, and Genius, album artwork from iTunes Search, and artist photos from Wikidata and Deezer. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, MusicBrainz, and Genius, album artwork from iTunes Search and Deezer, and artist photos from Wikidata and Deezer. |
 | `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files, and of downloaded images, as image files. |
 | `src/images.rs` | The album artwork and the artist photo in cells: decoding, half blocks, kitty Unicode placeholders and placements, and the kitty graphics query. |
 
@@ -119,9 +119,9 @@ Lyvu sends playback commands to real players.
 - An entry does not expire. `R` sets `State::refresh`, and the next load
   skips the cache and writes each new result over the old entry.
 - The artwork comes from the player, else from iTunes
-  (`net::artwork_url`). The artist photo comes from Wikidata, else from
-  Deezer. A source that has no image, or whose image fails, gives the turn
-  to the next one (`load_image`).
+  (`net::artwork_url`), else from Deezer (`net::deezer_cover`). The artist
+  photo comes from Wikidata, else from Deezer. A source that has no image,
+  or whose image fails, gives the turn to the next one (`load_image`).
 - `cache::prune` runs when Lyvu starts. It removes entries whose file time
   is older than 90 days. `cache::load` updates the file time, so the time
   tells when the entry was used last.
