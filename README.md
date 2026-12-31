@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.gif" alt="Lyvu shows the lyrics, the song, and the artist of &quot;Bohemian Rhapsody&quot;" width="501">
+  <img src="assets/demo.gif" alt="Lyvu shows the lyrics, the song, and the artist of &quot;Don&#39;t Stop Me Now&quot;" width="521">
 </p>
 
 Lyvu finds the song that plays now in your media player. It shows the synced
