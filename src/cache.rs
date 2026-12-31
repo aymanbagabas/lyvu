@@ -20,7 +20,7 @@ use crate::net::Track;
 
 /// Change this when the format of a cached type changes. Entries of other
 /// versions are not read, and are removed when they are unused for long.
-const VERSION: &str = "v2";
+const VERSION: &str = "v1";
 
 /// The time after which an unused entry is removed.
 const UNUSED: Duration = Duration::from_secs(90 * 24 * 60 * 60);
