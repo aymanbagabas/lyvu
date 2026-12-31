@@ -86,10 +86,11 @@ pub fn track_key(track: &Track) -> String {
 
 /// The key of the artwork: the artist and the album, so that the tracks of
 /// an album share one image. Without an album, it is the key of the track.
+/// The empty line keeps an album key apart from the key of a track.
 pub fn art_key(track: &Track) -> String {
     match track.album.as_deref().map(str::trim) {
         Some(album) if !album.is_empty() => {
-            format!("{}\n{album}", track.artist.trim()).to_lowercase()
+            format!("{}\n\n{album}", track.artist.trim()).to_lowercase()
         }
         _ => track_key(track),
     }
@@ -220,6 +221,10 @@ mod tests {
         assert_eq!(
             art_key(&track("School", Some(" "))),
             track_key(&track("School", None))
+        );
+        assert_ne!(
+            art_key(&track("School", Some("Dreamer"))),
+            art_key(&track("Dreamer", None))
         );
     }
 
