@@ -329,12 +329,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_a_webp_image() {
-        let mut webp = Vec::new();
-        RgbImage::new(2, 2)
-            .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
-            .unwrap();
-        assert!(decode(&webp, COVER).is_ok());
+    fn decodes_webp_and_gif_images() {
+        for format in [ImageFormat::WebP, ImageFormat::Gif] {
+            let mut data = Vec::new();
+            image::RgbaImage::new(2, 2)
+                .write_to(&mut Cursor::new(&mut data), format)
+                .unwrap();
+            assert!(decode(&data, COVER).is_ok(), "{format:?}");
+        }
     }
 
     #[test]

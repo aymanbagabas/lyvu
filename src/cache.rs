@@ -2,7 +2,7 @@
 //!
 //! Each entry is a JSON file in the user cache directory. An image entry
 //! is the image file as it was downloaded, with the extension of its type:
-//! `.jpg`, `.png`, or `.webp`. Only results that were found go in the
+//! `.jpg`, `.png`, `.webp`, or `.gif`. Only results that were found go in the
 //! cache. An entry does not expire: `R` loads it again.
 //! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
 //! the cache does not grow without limit.
@@ -24,10 +24,11 @@ use crate::net::Track;
 const VERSION: &str = "v1";
 
 /// The image types that the cache keeps, with their file extensions.
-const IMAGES: [(ImageFormat, &str); 3] = [
+const IMAGES: [(ImageFormat, &str); 4] = [
     (ImageFormat::Jpeg, "jpg"),
     (ImageFormat::Png, "png"),
     (ImageFormat::WebP, "webp"),
+    (ImageFormat::Gif, "gif"),
 ];
 
 /// The time after which an unused entry is removed.
