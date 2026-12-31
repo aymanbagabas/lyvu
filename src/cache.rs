@@ -263,10 +263,13 @@ mod tests {
                 .collect();
             assert_eq!(kept, [format]);
         }
-        if let Some(dir) =
-            path("test-images", &key, "").and_then(|p| p.parent().map(Path::to_owned))
-        {
-            let _ = fs::remove_dir_all(dir);
+        // Remove only the files of this key. Another test run can use the
+        // directory, so it goes only when it is empty.
+        for (_, ext) in IMAGES {
+            if let Some(file) = path("test-images", &key, ext) {
+                let _ = fs::remove_file(&file);
+                let _ = file.parent().map(fs::remove_dir);
+            }
         }
     }
 
