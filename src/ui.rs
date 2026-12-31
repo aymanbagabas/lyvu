@@ -411,15 +411,17 @@ fn button<S: TextSurface>(
 /// The status bar. Like Lyvi, the right side shows the view and the scroll
 /// position. The left side has the playback buttons and the time.
 fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: &str) {
+    // Like the text, the status bar has a margin of one column on each side.
     let status = state.status.clone();
     let mut x = match &status {
-        Some(status) => buttons(state, s, controls(status), 0, y),
-        None => 0,
+        Some(status) => buttons(state, s, controls(status), 1, y),
+        None => 1,
     };
+    let end = w.saturating_sub(1);
     // A message replaces everything after the buttons until it expires.
     if let Some(message) = state.message().map(str::to_owned) {
-        let x = if x > 0 { x + 2 } else { 0 };
-        put(s, (x, y, w.saturating_sub(x), 1), &message, PLAIN);
+        let x = if status.is_some() { x + 2 } else { x };
+        put(s, (x, y, end.saturating_sub(x), 1), &message, PLAIN);
         return;
     }
     if let Some(status) = &status {
@@ -435,10 +437,10 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
 
     // The right side drops what does not fit after the left side: first the
     // offset, then the position, then the view name.
-    let left = if x > 0 { x + 2 } else { 0 };
+    let left = if status.is_some() { x + 2 } else { x };
     let view = state.view.name();
     let pos = format!("{pos:>10}");
-    let mut rx = w;
+    let mut rx = end;
     if left + s.str_width(view) + s.str_width(&pos) <= rx {
         rx -= s.str_width(&pos);
         s.set_str((rx, y), &pos, PLAIN);
@@ -948,33 +950,33 @@ mod tests {
                 .collect::<String>()
         };
         assert_eq!(
-            row(&mut state, 48),
-            "<< |> >>  1:07 / 5:55   +0.50s  lyrics       All"
+            row(&mut state, 50),
+            " << |> >>  1:07 / 5:55   +0.50s  lyrics       All "
         );
         assert_eq!(
-            row(&mut state, 40),
-            "<< |> >>  1:07 / 5:55   lyrics       All"
+            row(&mut state, 42),
+            " << |> >>  1:07 / 5:55   lyrics       All "
         );
-        assert_eq!(row(&mut state, 30), "<< |> >>  1:07 / 5:55   lyrics");
-        assert_eq!(row(&mut state, 26), "<< |> >>  1:07 / 5:55     ");
+        assert_eq!(row(&mut state, 32), " << |> >>  1:07 / 5:55   lyrics ");
+        assert_eq!(row(&mut state, 26), " << |> >>  1:07 / 5:55    ");
 
         // A message replaces everything after the buttons.
         state.say("Cannot pause: the player cannot take commands now.");
         assert_eq!(
             row(&mut state, 40),
-            "<< |> >>  Cannot pause: the player cann…"
+            " << |> >>  Cannot pause: the player ca… "
         );
         // With no player, the message starts at the left edge.
         let status = state.status.take();
         assert_eq!(
             row(&mut state, 40),
-            "Cannot pause: the player cannot take co…"
+            " Cannot pause: the player cannot take … "
         );
         state.status = status;
         // With no time, only one gap follows the buttons.
         state.message = None;
         state.scrub = None;
-        assert_eq!(row(&mut state, 26), "<< |> >>  lyrics       All");
+        assert_eq!(row(&mut state, 28), " << |> >>  lyrics       All ");
     }
 
     #[test]
