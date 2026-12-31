@@ -676,8 +676,8 @@ fn find_player(client: &Client, id: &str) -> nowplaying::Result<Option<Player>> 
     Ok((same_app.len() == 1).then(|| same_app.remove(0)))
 }
 
-/// Loads the artwork of the track: from the player `id`, else from the
-/// web. Only the images that Lyvu downloads go in the cache.
+/// Loads the artwork of the track: from the player `id`, else from iTunes,
+/// else from Deezer. Only the images that Lyvu downloads go in the cache.
 ///
 /// This runs on a worker thread with its own client, because a call to the
 /// player can be slow, and the main thread keeps its client for commands.
@@ -720,7 +720,11 @@ fn load_art(
         Some(art) => Ok(Some(art)),
         None => {
             let key = format!("{}\n{}", track.artist, track.title).to_lowercase();
-            download(key, &|| net::artwork_url(track))
+            // When iTunes has no artwork, or it fails, try Deezer.
+            match download(key.clone(), &|| net::artwork_url(track)) {
+                Ok(Some(art)) => Ok(Some(art)),
+                _ => download(key, &|| net::deezer_cover(track)),
+            }
         }
     }
 }

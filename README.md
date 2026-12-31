@@ -29,8 +29,10 @@ you playback controls, with the keyboard or the mouse.
   with credits, albums, dates, genres, and band members from
   [Wikidata](https://www.wikidata.org) and
   [MusicBrainz](https://musicbrainz.org).
-- **Album artwork and artist photos.** Terminals with the kitty graphics
-  protocol show the images. Other terminals show them with half blocks.
+- **Album artwork and artist photos.** The artwork comes from the player,
+  else from the iTunes Search API, else from Deezer. Terminals with the
+  kitty graphics protocol show the images. Other terminals show them with
+  half blocks.
 - **Playback controls:** play, pause, previous, next, seek, shuffle, and
   repeat.
 - **Full mouse support:** click a lyrics line to seek to it, drag the
