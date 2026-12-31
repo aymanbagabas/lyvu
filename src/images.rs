@@ -329,15 +329,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_a_webp_image() {
-        let mut webp = Vec::new();
-        RgbImage::new(2, 2)
-            .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
-            .unwrap();
-        assert!(decode(&webp, COVER).is_ok());
-    }
-
-    #[test]
     fn decodes_a_4x4_image_into_half_blocks() {
         let color = |x: u32, y: u32| (x as u8 * 60, y as u8 * 60, 200 - x as u8 * 10);
         let image = RgbImage::from_fn(4, 4, |x, y| {

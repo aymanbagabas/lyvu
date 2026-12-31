@@ -22,10 +22,9 @@ The first release.
   "About" text from [Genius](https://genius.com) before the other sections,
   and, for a song, Genius adds the details that the other sources do not
   have.
-- The album artwork and a photo of the artist. The artwork comes from the
-  player, else from the iTunes Search API, else from Deezer. Lyvu reads
-  JPEG, PNG, and WebP images. Terminals with the kitty graphics protocol
-  show the images. Other terminals show their colors with half blocks.
+- The album artwork and a photo of the artist. Terminals with the kitty
+  graphics protocol show the images. Other terminals show their colors with
+  half blocks.
 - Playback controls through
   [nowplaying](https://github.com/aymanbagabas/nowplaying): MediaRemote on
   macOS, MPRIS on Linux and the BSDs, and the system media controls (GSMTC)

@@ -669,10 +669,9 @@ fn find_player(client: &Client, id: &str) -> nowplaying::Result<Option<Player>> 
     Ok((same_app.len() == 1).then(|| same_app.remove(0)))
 }
 
-/// Loads the artwork of the track: from the player `id`, else from iTunes,
-/// else from Deezer. A source that has no artwork, or whose image fails,
-/// gives the turn to the next one. Only the images that Lyvu downloads go in
-/// the cache.
+/// Loads the artwork of the track: from the player `id`, else from iTunes.
+/// A source that has no artwork, or whose image fails, gives the turn to the
+/// next one. Only the images that Lyvu downloads go in the cache.
 ///
 /// This runs on a worker thread with its own client, because a call to the
 /// player can be slow, and the main thread keeps its client for commands.
@@ -701,11 +700,7 @@ fn load_art(
         }
         _ => {}
     }
-    let sources: [&dyn Fn() -> _; 3] = [
-        &|| Ok(player_url.clone()),
-        &|| net::artwork_url(track),
-        &|| net::deezer_cover(track),
-    ];
+    let sources: [&dyn Fn() -> _; 2] = [&|| Ok(player_url.clone()), &|| net::artwork_url(track)];
     load_image(cache, refresh, decode, &sources, send);
 }
 
@@ -744,7 +739,7 @@ fn load_image(
     send: &dyn Fn(Result<Option<images::Art>, String>),
 ) {
     let hit = (!refresh)
-        .then(|| cache.load_image().and_then(|d| decode(&d).ok()))
+        .then(|| cache.load_bytes().and_then(|d| decode(&d).ok()))
         .flatten();
     let cached = hit.is_some();
     if cached {
@@ -759,7 +754,7 @@ fn load_image(
         });
         match found {
             Ok(Some((data, art))) => {
-                cache.store_image(&data);
+                cache.store_bytes(&data);
                 return send(Ok(Some(art)));
             }
             Ok(None) => {}
