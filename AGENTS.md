@@ -125,6 +125,10 @@ Lyvu sends playback commands to real players.
   the text, the progress bar, the status bar, then the second header row.
   Without the status bar, the time and the playback buttons go at the right
   of the header, and the header artwork shows in each view.
+- The status bar keeps the playback buttons and the time. On a narrow
+  screen, it drops the offset, then the position, then the view name. A
+  message replaces everything after the buttons until it expires, or the
+  whole status bar when there are no buttons.
 - Lyrics lines that are sung are regular, and lines to come are faint. The
   sung line is bold. With word times, its sung words are bold and the rest
   is faint.

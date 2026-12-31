@@ -411,51 +411,59 @@ fn button<S: TextSurface>(
 /// The status bar. Like Lyvi, the right side shows the view and the scroll
 /// position. The left side has the playback buttons and the time.
 fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: &str) {
-    let right = format!("{}{:>10}", state.view.name(), pos);
-    let mut rx = w.saturating_sub(s.str_width(&right));
-    button(state, s, rx, y, state.view.name(), PLAIN, Action::NextView);
-    s.set_str(
-        (rx + s.str_width(state.view.name()), y),
-        &format!("{pos:>10}"),
-        PLAIN,
-    );
+    let status = state.status.clone();
+    let mut x = match &status {
+        Some(status) => buttons(state, s, controls(status), 0, y),
+        None => 0,
+    };
+    // A message replaces everything after the buttons until it expires.
+    if let Some(message) = state.message().map(str::to_owned) {
+        let x = if x > 0 { x + 2 } else { 0 };
+        put(s, (x, y, w.saturating_sub(x), 1), &message, PLAIN);
+        return;
+    }
+    if let Some(status) = &status {
+        let time = time_label(state, status);
+        if !time.is_empty() {
+            x += 2;
+            // The wheel seeks on the time, but a click does nothing, so it
+            // does not change under the mouse.
+            target(state, x, y, s.str_width(&time), Action::Time);
+            x = s.set_str((x, y), &time, PLAIN).x;
+        }
+    }
+
+    // The right side drops what does not fit after the left side: first the
+    // offset, then the position, then the view name.
+    let left = if x > 0 { x + 2 } else { 0 };
+    let view = state.view.name();
+    let pos = format!("{pos:>10}");
+    let mut rx = w;
+    if left + s.str_width(view) + s.str_width(&pos) <= rx {
+        rx -= s.str_width(&pos);
+        s.set_str((rx, y), &pos, PLAIN);
+    }
+    if left + s.str_width(view) <= rx {
+        rx -= s.str_width(view);
+        button(state, s, rx, y, view, PLAIN, Action::NextView);
+    }
     // The lyrics timing offset goes just before the view name.
     if state.offset_ms != 0 {
         let offset = offset_label(state.offset_ms);
-        rx = rx.saturating_sub(s.str_width(&offset) + 2);
-        s.set_str((rx, y), &offset, PLAIN);
+        if left + s.str_width(&offset) + 2 <= rx {
+            rx -= s.str_width(&offset) + 2;
+            s.set_str((rx, y), &offset, PLAIN);
+        }
     }
 
-    let Some(status) = state.status.clone() else {
-        return;
-    };
-    let mut x = buttons(state, s, controls(&status), 0, y) + 2;
-    let time = time_label(state, &status);
-    // The wheel seeks on the time, but a click does nothing, so it does not
-    // change under the mouse.
-    let width = s.str_width(&time);
-    target(state, x, y, width, Action::Time);
-    x = s.set_str((x, y), &time, PLAIN).x;
-
-    let mut extra = Vec::new();
-    if state.view == View::Lyrics && !state.follow {
-        extra.push(("follow".to_owned(), Some(Action::Follow)));
-    }
-    if let Some(m) = state.message() {
-        extra.push((m.to_owned(), None));
-    }
-    for (text, action) in extra {
-        // The gap goes before the item, out of its click area.
+    if status.is_some() && state.view == View::Lyrics && !state.follow {
+        // The gap goes before the button, out of its click area.
         x += 2;
         let room = rx.saturating_sub(x + 1);
-        if room == 0 {
-            break;
+        if room > 0 {
+            let text = fit(s, "follow", room);
+            button(state, s, x, y, &text, BOLD, Action::Follow);
         }
-        let text = fit(s, &text, room);
-        x = match action {
-            Some(a) => button(state, s, x, y, &text, BOLD, a),
-            None => s.set_str((x, y), &text, PLAIN).x,
-        };
     }
 }
 
@@ -916,6 +924,57 @@ mod tests {
         // The family emoji is one grapheme, so it is cut as a whole.
         let family = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b";
         assert_eq!(fit(&screen, family, 4), "a…");
+    }
+
+    #[test]
+    fn a_narrow_status_bar_drops_the_right_side_first() {
+        let mut state = state(false);
+        state.track = Some(crate::net::Track {
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            duration: None,
+        });
+        let mut status = Status::default();
+        status.metadata.duration = Some(std::time::Duration::from_secs(355));
+        state.status = Some(status);
+        state.scrub = Some(std::time::Duration::from_secs(67));
+        state.offset_ms = 500;
+        let row = |state: &mut State, w: u16| {
+            let mut screen = Screen::new(Vec::new(), (w, 6));
+            draw(state, &mut screen);
+            (0..w)
+                .map(|x| screen.cell((x, 5).into()).unwrap().content().to_owned())
+                .collect::<String>()
+        };
+        assert_eq!(
+            row(&mut state, 48),
+            "<< |> >>  1:07 / 5:55   +0.50s  lyrics       All"
+        );
+        assert_eq!(
+            row(&mut state, 40),
+            "<< |> >>  1:07 / 5:55   lyrics       All"
+        );
+        assert_eq!(row(&mut state, 30), "<< |> >>  1:07 / 5:55   lyrics");
+        assert_eq!(row(&mut state, 26), "<< |> >>  1:07 / 5:55     ");
+
+        // A message replaces everything after the buttons.
+        state.say("Cannot pause: the player cannot take commands now.");
+        assert_eq!(
+            row(&mut state, 40),
+            "<< |> >>  Cannot pause: the player cann…"
+        );
+        // With no player, the message starts at the left edge.
+        let status = state.status.take();
+        assert_eq!(
+            row(&mut state, 40),
+            "Cannot pause: the player cannot take co…"
+        );
+        state.status = status;
+        // With no time, only one gap follows the buttons.
+        state.message = None;
+        state.scrub = None;
+        assert_eq!(row(&mut state, 26), "<< |> >>  lyrics       All");
     }
 
     #[test]
