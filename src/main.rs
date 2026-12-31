@@ -721,7 +721,7 @@ fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
 ) {
     let hit = (!refresh).then(|| cache.load()).flatten();
     let cached = hit.is_some();
-    if hit.is_some() {
+    if cached {
         send(Ok(hit));
     }
     let r = load();
@@ -747,7 +747,7 @@ fn load_image(
         .then(|| cache.load_image().and_then(|d| decode(&d).ok()))
         .flatten();
     let cached = hit.is_some();
-    if hit.is_some() {
+    if cached {
         send(Ok(hit));
     }
     let mut error = None;
