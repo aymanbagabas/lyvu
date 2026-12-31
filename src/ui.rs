@@ -16,6 +16,8 @@
 //! acts on what the last frame showed.
 
 use nowplaying::{PlaybackStatus, Status};
+use uncurses::ansi::truncate::truncate_mode;
+use uncurses::ansi::wrap::wrap_mode;
 use uncurses::cell::Cell;
 use uncurses::style::{AttrFlags, Style};
 use uncurses::text::TextSurface;
@@ -24,6 +26,18 @@ use crate::images::{self, Place};
 use crate::lrc::Lyrics;
 use crate::net::{Block, Doc, clock};
 use crate::{Action, KEYS, Load, MOUSE, State, Target, View, offset_label};
+
+const PLAIN: Style = Style::EMPTY;
+const BOLD: Style = Style {
+    attrs: AttrFlags::BOLD,
+    ..Style::EMPTY
+};
+const FAINT: Style = Style {
+    attrs: AttrFlags::FAINT,
+    ..Style::EMPTY
+};
+/// The mark at the end of cut text.
+const ELLIPSIS: &str = "…";
 
 /// The terminal title: the artist and the title, the same in each view.
 pub fn title(state: &State) -> String {
@@ -97,9 +111,9 @@ fn header_lines<S: TextSurface>(
     let track = state.track.as_ref();
     let title = or_na(track.map(|t| t.title.as_str()));
     let artist = or_na(track.map(|t| t.artist.as_str()));
-    put(s, x, 0, first_width, &title, Style::new().bold());
+    put(s, (x, 0, first_width, 1), &title, BOLD);
     if second_width > 0 {
-        put(s, x, 1, second_width, &artist, Style::new().faint());
+        put(s, (x, 1, second_width, 1), &artist, FAINT);
     }
 }
 
@@ -188,13 +202,13 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
         if let Some((_, n)) = art_size {
             rows.extend((0..n).map(|r| Row {
                 art: Some(r),
-                ..Row::new("", Style::new())
+                ..Row::new("", PLAIN)
             }));
-            rows.push(Row::new("", Style::new()));
+            rows.push(Row::new("", PLAIN));
         }
     };
     if state.status.is_none() || state.track.is_none() {
-        rows.push(Row::new("Not playing", Style::new()));
+        rows.push(Row::new("Not playing", PLAIN));
     } else {
         match state.view {
             View::Lyrics => current = lyrics(state, s, width, &mut rows),
@@ -327,7 +341,7 @@ fn header_controls<S: TextSurface>(
     if tw > 0 && x + tw + 2 < right[0] {
         let tx = right[0] - tw;
         target(state, tx, 0, tw, Action::Time);
-        s.set_str((tx, 0), &time, Style::new());
+        s.set_str((tx, 0), &time, PLAIN);
         right[0] = tx - 2;
     }
 }
@@ -349,7 +363,7 @@ fn blur<S: TextSurface>(s: &mut S, w: u16, h: u16) {
                 if cell.content() == "▀" || images::is_placeholder(cell.content()) {
                     *cell = Cell::new(" ", 1);
                 }
-                cell.set_style(Style::new().faint());
+                cell.set_style(FAINT);
             }
         }
     }
@@ -399,25 +413,17 @@ fn button<S: TextSurface>(
 fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: &str) {
     let right = format!("{}{:>10}", state.view.name(), pos);
     let mut rx = w.saturating_sub(s.str_width(&right));
-    button(
-        state,
-        s,
-        rx,
-        y,
-        state.view.name(),
-        Style::new(),
-        Action::NextView,
-    );
+    button(state, s, rx, y, state.view.name(), PLAIN, Action::NextView);
     s.set_str(
         (rx + s.str_width(state.view.name()), y),
         &format!("{pos:>10}"),
-        Style::new(),
+        PLAIN,
     );
     // The lyrics timing offset goes just before the view name.
     if state.offset_ms != 0 {
         let offset = offset_label(state.offset_ms);
         rx = rx.saturating_sub(s.str_width(&offset) + 2);
-        s.set_str((rx, y), &offset, Style::new());
+        s.set_str((rx, y), &offset, PLAIN);
     }
 
     let Some(status) = state.status.clone() else {
@@ -429,7 +435,7 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
     // change under the mouse.
     let width = s.str_width(&time);
     target(state, x, y, width, Action::Time);
-    x = s.set_str((x, y), &time, Style::new()).x;
+    x = s.set_str((x, y), &time, PLAIN).x;
 
     let mut extra = Vec::new();
     if state.view == View::Lyrics && !state.follow {
@@ -447,8 +453,8 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
         }
         let text = fit(s, &text, room);
         x = match action {
-            Some(a) => button(state, s, x, y, &text, Style::new().bold(), a),
-            None => s.set_str((x, y), &text, Style::new()).x,
+            Some(a) => button(state, s, x, y, &text, BOLD, a),
+            None => s.set_str((x, y), &text, PLAIN).x,
         };
     }
 }
@@ -461,11 +467,7 @@ type Controls = [(&'static str, Style, Action); 3];
 fn controls(status: &Status) -> Controls {
     let caps = &status.capabilities;
     let dim = |on: bool| {
-        if on {
-            Style::new()
-        } else {
-            Style::new().faint()
-        }
+        if on { PLAIN } else { FAINT }
     };
     let toggle = if status.playback == PlaybackStatus::Playing {
         "||"
@@ -527,28 +529,25 @@ fn progress<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16) {
     });
     let head = (fraction * (w - 1) as f64).round() as u16;
     target(state, 0, y, w, Action::Progress { x: 0, width: w });
-    s.set_str((0, y), &"─".repeat(head as usize), Style::new());
-    s.set_str((head, y), "╼", Style::new());
+    s.set_str((0, y), &"─".repeat(head as usize), PLAIN);
+    s.set_str((head, y), "╼", PLAIN);
     let rest = (w - head - 1) as usize;
-    s.set_str((head + 1, y), &"╌".repeat(rest), Style::new().faint());
+    s.set_str((head + 1, y), &"╌".repeat(rest), FAINT);
 }
 
 /// Adds the lyrics rows, and returns the index of the sung row among them.
 fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>) -> Option<usize> {
     let lyrics: &Lyrics = match &state.lyrics {
         Load::Idle | Load::Loading => {
-            rows.push(Row::new("Searching for lyrics…", Style::new()));
+            rows.push(Row::new("Searching for lyrics…", PLAIN));
             return None;
         }
         Load::Failed(e) => {
-            rows.push(Row::new(
-                format!("Cannot load the lyrics: {e}"),
-                Style::new(),
-            ));
+            rows.push(Row::new(format!("Cannot load the lyrics: {e}"), PLAIN));
             return None;
         }
         Load::Ready(None) => {
-            rows.push(Row::new("No lyrics found", Style::new()));
+            rows.push(Row::new("No lyrics found", PLAIN));
             return None;
         }
         Load::Ready(Some(l)) => l,
@@ -570,10 +569,10 @@ fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>)
         // Sung lines are regular and the lines to come are faint. Before the
         // first line starts, all lines are to come. Plain lyrics are regular.
         let style = match current {
-            _ if !lyrics.synced => Style::new(),
-            Some(c) if i == c && words.is_none() => Style::new().bold(),
-            Some(c) if i <= c => Style::new(),
-            _ => Style::new().faint(),
+            _ if !lyrics.synced => PLAIN,
+            Some(c) if i == c && words.is_none() => BOLD,
+            Some(c) if i <= c => PLAIN,
+            _ => FAINT,
         };
         for part in wrap(s, &line.text, width) {
             let mut row = Row::new(part, style);
@@ -586,9 +585,9 @@ fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>)
             rows.push(row);
         }
     }
-    rows.push(Row::new("", Style::new()));
+    rows.push(Row::new("", PLAIN));
     let lead = "-- Lyrics from ";
-    let mut row = Row::new(format!("{lead}{}", lyrics.source), Style::new().faint());
+    let mut row = Row::new(format!("{lead}{}", lyrics.source), FAINT);
     if let Some(link) = &lyrics.link {
         row.action = Some(Action::Open(link.clone()));
         row.lead = s.str_width(lead);
@@ -601,18 +600,15 @@ fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>)
 fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, rows: &mut Vec<Row>) {
     let doc = match load {
         Load::Idle | Load::Loading => {
-            rows.push(Row::new("Searching…", Style::new()));
+            rows.push(Row::new("Searching…", PLAIN));
             return;
         }
         Load::Failed(e) if e.is_empty() => {
-            rows.push(Row::new(none, Style::new()));
+            rows.push(Row::new(none, PLAIN));
             return;
         }
         Load::Failed(e) => {
-            rows.push(Row::new(
-                format!("Cannot load the details: {e}"),
-                Style::new(),
-            ));
+            rows.push(Row::new(format!("Cannot load the details: {e}"), PLAIN));
             return;
         }
         Load::Ready(d) => d,
@@ -622,31 +618,27 @@ fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, row
         match block {
             Block::Heading(t) => {
                 if n > 0 {
-                    rows.push(Row::new("", Style::new()));
+                    rows.push(Row::new("", PLAIN));
                 }
-                rows.push(Row::new(t.clone(), Style::new().bold()));
+                rows.push(Row::new(t.clone(), BOLD));
             }
             Block::Field(label, value) => {
                 let parts = wrap(s, value, width.saturating_sub(label_width).max(1));
                 for (i, part) in parts.into_iter().enumerate() {
                     let label = if i == 0 { *label } else { "" };
                     let text = format!("{label:<w$}{part}", w = label_width as usize);
-                    rows.push(Row::new(text, Style::new()));
+                    rows.push(Row::new(text, PLAIN));
                 }
             }
             Block::Text(t) => {
-                rows.extend(
-                    wrap(s, t, width)
-                        .into_iter()
-                        .map(|p| Row::new(p, Style::new())),
-                );
+                rows.extend(wrap(s, t, width).into_iter().map(|p| Row::new(p, PLAIN)));
             }
             Block::Source(url) => {
                 // A run of links has a blank line before it.
                 if n > 0 && !matches!(doc[n - 1], Block::Source(_)) {
-                    rows.push(Row::new("", Style::new()));
+                    rows.push(Row::new("", PLAIN));
                 }
-                let mut row = Row::new(url.clone(), Style::new().faint());
+                let mut row = Row::new(url.clone(), FAINT);
                 row.action = Some(Action::Open(url.clone()));
                 rows.push(row);
             }
@@ -662,59 +654,35 @@ fn help<S: TextSurface>(s: &mut S, w: u16, h: u16) {
     let key_width = keys.map(|(k, _)| s.str_width(k)).max().unwrap_or(0) + 2;
     let title = concat!("lyvu ", env!("CARGO_PKG_VERSION"));
 
-    let mut lines: Vec<(&str, &str, Style)> = vec![
-        (title, "", Style::new().bold()),
-        ("", "", Style::new()),
-        ("Keys", "", Style::new().bold()),
-    ];
-    lines.extend(KEYS.iter().map(|(k, t)| (*k, *t, Style::new())));
-    lines.push(("", "", Style::new()));
-    lines.push(("Mouse", "", Style::new().bold()));
-    lines.extend(MOUSE.iter().map(|(k, t)| (*k, *t, Style::new())));
-    lines.push(("", "", Style::new()));
-    lines.push((
-        "-- Press a key or click to go back",
-        "",
-        Style::new().faint(),
-    ));
+    let mut lines: Vec<(&str, &str, Style)> =
+        vec![(title, "", BOLD), ("", "", PLAIN), ("Keys", "", BOLD)];
+    lines.extend(KEYS.iter().map(|(k, t)| (*k, *t, PLAIN)));
+    lines.push(("", "", PLAIN));
+    lines.push(("Mouse", "", BOLD));
+    lines.extend(MOUSE.iter().map(|(k, t)| (*k, *t, PLAIN)));
+    lines.push(("", "", PLAIN));
+    lines.push(("-- Press a key or click to go back", "", FAINT));
 
     let width = w - 2;
     for (y, (key, what, style)) in lines.into_iter().take(h as usize).enumerate() {
         let y = y as u16;
-        put(s, 1, y, width, key, style);
+        put(s, (1, y, width, 1), key, style);
         if !what.is_empty() && key_width < width {
-            put(s, 1 + key_width, y, width - key_width, what, Style::new());
+            put(s, (1 + key_width, y, width - key_width, 1), what, PLAIN);
         }
     }
 }
 
 // -- Text helpers -----------------------------------------------------------
 
-/// Writes `text` at `(x, y)`, cut to `max` columns.
-fn put<S: TextSurface>(s: &mut S, x: u16, y: u16, max: u16, text: &str, style: Style) {
-    let text = fit(s, text, max);
-    s.set_str((x, y), &text, style);
+/// Writes `text` in `rect`, with an ellipsis at the end of a cut.
+fn put<S: TextSurface>(s: &mut S, rect: (u16, u16, u16, u16), text: &str, style: Style) {
+    s.set_str_rect_truncate(rect, text, style, ELLIPSIS, style);
 }
 
 /// Cuts `text` to `max` columns, with an ellipsis at the end of a cut.
 fn fit<S: TextSurface>(s: &S, text: &str, max: u16) -> String {
-    if s.str_width(text) <= max {
-        return text.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for ch in text.chars() {
-        let cw = s.str_width(ch.encode_utf8(&mut [0; 4]));
-        if used + cw + 1 > max {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    if max > 0 {
-        out.push('…');
-    }
-    out
+    truncate_mode(text, max.into(), ELLIPSIS, s.width_mode(), s.eaw_wide())
 }
 
 /// Splits `text` after its `n`th character that is not whitespace.
@@ -734,39 +702,12 @@ fn split_after(text: &str, n: usize) -> (&str, &str) {
     (text, "")
 }
 
-/// Breaks `text` into rows of at most `width` columns, at spaces when it can.
+/// Breaks `text` into rows of at most `width` columns, at spaces and hyphens
+/// when it can.
 fn wrap<S: TextSurface>(s: &S, text: &str, width: u16) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut used = 0;
-    for word in text.split_whitespace() {
-        let ww = s.str_width(word);
-        if used > 0 && used + 1 + ww > width {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-        }
-        if ww > width {
-            // Break a word that is wider than a row.
-            for ch in word.chars() {
-                let cw = s.str_width(ch.encode_utf8(&mut [0; 4]));
-                if used + cw > width {
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
-                }
-                row.push(ch);
-                used += cw;
-            }
-            continue;
-        }
-        if used > 0 {
-            row.push(' ');
-            used += 1;
-        }
-        row.push_str(word);
-        used += ww;
-    }
-    rows.push(row);
-    rows
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rows = wrap_mode(&words, width.into(), "-", s.width_mode(), s.eaw_wide());
+    rows.split('\n').map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -957,6 +898,24 @@ mod tests {
         let mut screen = Screen::new(Vec::new(), (40, 1));
         draw(&mut state, &mut screen);
         assert_eq!(text(&screen, 0), " Song             1:07 / 5:55  << |> >> ");
+    }
+
+    #[test]
+    fn wraps_at_spaces_and_cuts_whole_graphemes() {
+        let screen = Screen::new(Vec::new(), (40, 10));
+        assert_eq!(
+            wrap(&screen, "one  two\nthree four", 9),
+            ["one two", "three", "four"]
+        );
+        assert_eq!(wrap(&screen, "abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(
+            wrap(&screen, "a self-made man", 7),
+            ["a self-", "made", "man"]
+        );
+        assert_eq!(wrap(&screen, "", 4), [""]);
+        // The family emoji is one grapheme, so it is cut as a whole.
+        let family = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b";
+        assert_eq!(fit(&screen, family, 4), "a…");
     }
 
     #[test]
