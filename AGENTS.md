@@ -140,9 +140,10 @@ Lyvu sends playback commands to real players.
 ## Release
 
 - A `v*` tag runs `.github/workflows/release.yml`. GoReleaser builds the
-  binaries, makes the GitHub release, and updates the formula in
-  `aymanbagabas/homebrew-tap`. Then the workflow publishes the crate to
-  crates.io.
+  binaries and the Linux packages, makes the GitHub release, and publishes
+  to Gemfury, Homebrew, Scoop, the WinGet fork, and the AUR. Then the
+  workflow publishes the crate to crates.io. Open the WinGet PR to
+  `microsoft/winget-pkgs` by hand.
 - Before a tag, set the version in `Cargo.toml`, and give its section in
   `CHANGELOG.md` the date. The release notes are that section.
 - crates.io does not accept git dependencies. `nowplaying-rs` must be a

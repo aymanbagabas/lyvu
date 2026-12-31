@@ -36,6 +36,37 @@ jobs:
       # GoReleaser's before hook installs cargo-zigbuild.
       - uses: mlugg/setup-zig@v2
 
+      # The `fury` CLI pushes the deb, rpm, and apk packages to Gemfury
+      # (repo.aymanbagabas.com). https://gemfury.com/guide/cli/install/
+      - name: Install Gemfury CLI
+        run: |
+          brew tap gemfury/tap
+          brew trust gemfury/tap
+          brew install fury-cli
+          fury --version
+
+      # The AUR is sometimes down for maintenance. Probe it with the git read
+      # that GoReleaser does. If it fails, skip the aur publisher, so that the
+      # rest of the release still ships.
+      - name: Check AUR availability
+        id: aur
+        env:
+          AUR_KEY: ${{ secrets.AUR_KEY }}
+        run: |
+          key="$(mktemp)"
+          printf '%s\n' "$AUR_KEY" > "$key"
+          chmod 600 "$key"
+          rc=0
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o ConnectTimeout=15 -o BatchMode=yes" \
+            git ls-remote ssh://aur@aur.archlinux.org/lyvu-bin.git >/dev/null 2>&1 || rc=$?
+          rm -f "$key"
+          if [ "$rc" -ne 0 ]; then
+            echo "::warning title=AUR skipped::AUR unreachable (git ls-remote rc=$rc). The aur publisher is skipped; publish it by hand when AUR is back."
+            echo "skip=--skip=aur" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=" >> "$GITHUB_OUTPUT"
+          fi
+
       # The release notes are the section of CHANGELOG.md for the tag.
       - name: Read the release notes
         run: |
@@ -56,11 +87,15 @@ jobs:
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean --release-notes=${{ env.NOTES }}
+          args: release --clean --release-notes=${{ env.NOTES }} ${{ steps.aur.outputs.skip }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # A PAT with write access to aymanbagabas/homebrew-tap.
+          # A PAT with write access to homebrew-tap, scoop-bucket, and the
+          # winget-pkgs fork.
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+          FURY_ACCOUNT: ${{ secrets.FURY_ACCOUNT }}
+          AUR_KEY: ${{ secrets.AUR_KEY }}
 
       # Keep the archives for a week, for debugging.
       - uses: actions/upload-artifact@v4

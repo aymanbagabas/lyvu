@@ -1,7 +1,10 @@
 # GoReleaser config for lyvu. It builds lyvu with cargo and cargo-zigbuild,
-# and publishes archives, checksums, and a Homebrew formula. CI needs zig and
-# cargo-zigbuild, plus a TAP_GITHUB_TOKEN secret with write access to the
-# aymanbagabas/homebrew-tap repo. See .github/workflows/release.yml.
+# and publishes archives, checksums, Linux packages (to Gemfury), a Homebrew
+# formula, a Scoop manifest, a WinGet manifest (to the aymanbagabas/winget-pkgs
+# fork), and an AUR package. CI needs zig, cargo-zigbuild, and the fury CLI,
+# plus these secrets: TAP_GITHUB_TOKEN, with write access to the tap, the
+# bucket, and the winget-pkgs fork; FURY_TOKEN and FURY_ACCOUNT; and AUR_KEY.
+# See .github/workflows/release.yml.
 version: 2
 
 project_name: lyvu
@@ -73,6 +76,26 @@ checksum:
 # release notes (--release-notes). Do not set changelog.disable, because it
 # also skips the release notes file.
 
+nfpms:
+  - id: packages
+    package_name: lyvu
+    file_name_template: "{{ .ConventionalFileName }}"
+    maintainer: Ayman Bagabas <ayman.bagabas@gmail.com>
+    homepage: https://github.com/aymanbagabas/lyvu
+    description: Lyrics, song stories, and artist details for the song that plays now.
+    license: MIT
+    formats: [deb, rpm, apk]
+    bindir: /usr/bin
+
+# Push the Linux packages to Gemfury, which serves the apt and yum repos at
+# repo.aymanbagabas.com. CI needs the `fury` CLI and a FURY_TOKEN.
+publishers:
+  - name: fury.io
+    ids:
+      - packages
+    dir: "{{ dir .ArtifactPath }}"
+    cmd: fury push --api-token={{ .Env.FURY_TOKEN }} --account={{ .Env.FURY_ACCOUNT }} {{ .ArtifactName }}
+
 brews:
   - name: lyvu
     repository:
@@ -91,6 +114,72 @@ brews:
       email: ayman.bagabas@gmail.com
     test: |
       system "#{bin}/lyvu", "--version"
+
+scoops:
+  - name: lyvu
+    repository:
+      owner: aymanbagabas
+      name: scoop-bucket
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    homepage: https://github.com/aymanbagabas/lyvu
+    description: Lyrics, song stories, and artist details for the song that plays now.
+    license: MIT
+    commit_author:
+      name: Ayman Bagabas
+      email: ayman.bagabas@gmail.com
+
+# Pushes the manifest to the lyvu-<version> branch on the
+# aymanbagabas/winget-pkgs fork. Open the PR to microsoft/winget-pkgs by hand:
+# the Microsoft enterprise rejects classic PATs that live longer than 8 days,
+# so CI can't open it.
+winget:
+  - name: lyvu
+    package_identifier: AymanBagabas.Lyvu
+    package_name: lyvu
+    publisher: Ayman Bagabas
+    publisher_url: https://github.com/aymanbagabas
+    publisher_support_url: https://github.com/aymanbagabas/lyvu/issues
+    author: Ayman Bagabas
+    homepage: https://github.com/aymanbagabas/lyvu
+    short_description: Lyrics, song stories, and artist details for the song that plays now.
+    license: MIT
+    license_url: https://github.com/aymanbagabas/lyvu/blob/main/LICENSE
+    release_notes_url: https://github.com/aymanbagabas/lyvu/releases/tag/{{ .Tag }}
+    tags:
+      - lyrics
+      - music
+      - now-playing
+      - terminal
+      - tui
+    repository:
+      owner: aymanbagabas
+      name: winget-pkgs
+      branch: "lyvu-{{ .Version }}"
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    commit_author:
+      name: Ayman Bagabas
+      email: ayman.bagabas@gmail.com
+
+aurs:
+  - name: lyvu-bin
+    homepage: https://github.com/aymanbagabas/lyvu
+    description: Lyrics, song stories, and artist details for the song that plays now
+    license: MIT
+    maintainers:
+      - Ayman Bagabas <ayman.bagabas@gmail.com>
+    private_key: "{{ .Env.AUR_KEY }}"
+    git_url: ssh://aur@aur.archlinux.org/lyvu-bin.git
+    provides:
+      - lyvu
+    conflicts:
+      - lyvu
+    commit_author:
+      name: Ayman Bagabas
+      email: ayman.bagabas@gmail.com
+    package: |-
+      install -Dm755 "./lyvu" "${pkgdir}/usr/bin/lyvu"
+      install -Dm644 ./LICENSE "${pkgdir}/usr/share/licenses/lyvu/LICENSE"
 
 release:
   github:

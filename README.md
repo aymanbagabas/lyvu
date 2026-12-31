@@ -42,11 +42,50 @@ you playback controls, with the keyboard or the mouse.
 
 ## Installation
 
-With [Homebrew](https://brew.sh):
+### Homebrew (macOS, Linux)
 
 ```sh
 brew install aymanbagabas/tap/lyvu
 ```
+
+### WinGet (Windows)
+
+```sh
+winget install AymanBagabas.Lyvu
+```
+
+### Scoop (Windows)
+
+```sh
+scoop bucket add aymanbagabas https://github.com/aymanbagabas/scoop-bucket
+scoop install lyvu
+```
+
+### Debian and Ubuntu
+
+```sh
+echo 'deb [trusted=yes] https://repo.aymanbagabas.com/apt/ /' | sudo tee /etc/apt/sources.list.d/aymanbagabas.list
+sudo apt update && sudo apt install lyvu
+```
+
+### Fedora and RHEL
+
+```sh
+echo '[aymanbagabas]
+name=Ayman Bagabas
+baseurl=https://repo.aymanbagabas.com/yum/
+enabled=1
+gpgcheck=0' | sudo tee /etc/yum.repos.d/aymanbagabas.repo
+sudo yum install lyvu
+```
+
+### Arch Linux (AUR)
+
+```sh
+yay -S lyvu-bin
+```
+
+### Cargo
 
 With [Cargo](https://doc.rust-lang.org/cargo/) (Rust 1.89 or later):
 
@@ -54,15 +93,19 @@ With [Cargo](https://doc.rust-lang.org/cargo/) (Rust 1.89 or later):
 cargo install lyvu
 ```
 
-With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which
-downloads a prebuilt binary:
+Or download the prebuilt binary with
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
 
 ```sh
 cargo binstall lyvu
 ```
 
-You can also download a binary for macOS, Linux, or Windows from the
-[releases](https://github.com/aymanbagabas/lyvu/releases).
+### Prebuilt binaries
+
+Download an archive for your system from the
+[latest release](https://github.com/aymanbagabas/lyvu/releases/latest), and
+put the `lyvu` binary on your `PATH`. The Linux binaries are static, so they
+run on any distribution.
 
 ## Usage
 
