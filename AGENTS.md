@@ -13,7 +13,7 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
-| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, and MusicBrainz, album artwork from iTunes Search, and artist photos from Wikidata and Deezer. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, MusicBrainz, and Genius, album artwork from iTunes Search, and artist photos from Wikidata and Deezer. |
 | `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files, and of downloaded images, as image files. |
 | `src/images.rs` | The album artwork and the artist photo in cells: decoding, half blocks, kitty Unicode placeholders and placements, and the kitty graphics query. |
 
@@ -72,10 +72,11 @@ Lyvu sends playback commands to real players.
 - `musicbrainz()` keeps 1.1 s between requests and tries a 503 again, up to
   5 times. Use the MusicBrainz ID from Wikidata (P434) for a lookup by ID,
   because a search is busy more often.
-- `net::fill` merges the two sources: list fields (`LISTS`) join the names
-  of both, other fields keep the Wikidata value, MusicBrainz adds the roles
-  of known members and the members that Wikidata does not have, and the
-  Wikidata story or biography stays.
+- `net::fill` adds the details of MusicBrainz or Genius to a document: list
+  fields (`LISTS`) join the names of both, other fields keep the first
+  value, MusicBrainz adds the roles of known members and the members that
+  Wikidata does not have, and the Wikidata story or biography stays. It does
+  not add Writer when the document has Lyricist or Composer.
 - `net::find_artist` finds an artist through a Wikidata search for items with
   a MusicBrainz artist ID (`haswbstatement:P434`). `net::song` searches for
   items with that performer (`haswbstatement:P175=Q…`). A hit counts only when
@@ -92,6 +93,15 @@ Lyvu sends playback commands to real players.
   `hasWordSync`. `net::lyrics` prefers word times, then line times, then
   plain lyrics, and accepts a search result only when its length is within
   2 seconds of the track.
+- Genius is used only when `LYVU_GENIUS_TOKEN` is set. Its load and cache
+  entry (`genius-song`, `genius-artist`) are separate from the song and
+  artist documents. `ui::join` calls `net::with_genius` when it draws, so
+  Genius never delays the view. The "About" section goes before the other
+  sections. The Genius fields go through `net::fill`: a list field gets the
+  names that it does not have, and another field gets the Genius value only
+  when it is missing. When Wikidata and MusicBrainz find no artist, the
+  artist view shows the Genius text alone. Never scrape the Genius pages: the
+  terms forbid it, and the lyrics are licensed.
 
 ## Cache
 
@@ -133,6 +143,12 @@ Lyvu sends playback commands to real players.
   sung line is bold. With word times, its sung words are bold and the rest
   is faint.
 - Lyvu adds notes under the lyrics with a `-- ` prefix, in faint text.
+- The song and artist views draw all the links (`Block::Source`) at the end,
+  in one run. A note (`Block::Text`) that follows a field has a blank line
+  above it.
+- The song view adds "No story found" when it draws a song with facts and no
+  section. Keep this note out of the documents, so that the cache never keeps
+  it.
 - Mouse support is a priority. Each clickable item adds a `Target` while it
   is drawn, so the mouse acts on what the last frame showed. Under the mouse,
   an item is bold, not underlined. Keep the gap between items out of their

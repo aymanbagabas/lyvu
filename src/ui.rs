@@ -24,7 +24,7 @@ use uncurses::text::TextSurface;
 
 use crate::images::{self, Place};
 use crate::lrc::Lyrics;
-use crate::net::{Block, Doc, clock};
+use crate::net::{Block, Doc, Genius, clock, has_facts, is_partial, with_genius};
 use crate::{Action, KEYS, Load, MOUSE, State, Target, View, offset_label};
 
 const PLAIN: Style = Style::EMPTY;
@@ -38,6 +38,7 @@ const FAINT: Style = Style {
 };
 /// The mark at the end of cut text.
 const ELLIPSIS: &str = "…";
+const NO_STORY: &str = "No story found";
 
 /// The terminal title: the artist and the title, the same in each view.
 pub fn title(state: &State) -> String {
@@ -214,18 +215,20 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
             View::Lyrics => current = lyrics(state, s, width, &mut rows),
             View::Song => {
                 art_rows(&mut rows);
-                document(s, width, &state.song, "No song info found", &mut rows);
+                let mut song = join(state.song.clone(), &state.genius_song);
+                // Facts with no section: no source has a story.
+                if let Load::Ready(doc) = &mut song
+                    && has_facts(doc)
+                    && !is_partial(doc)
+                    && !doc.iter().any(|b| matches!(b, Block::Heading(_)))
+                {
+                    doc.push(Block::Text(NO_STORY.into()));
+                }
+                document(s, width, &song, "No song info found", &mut rows);
             }
             View::Artist => {
-                // No artist shows the "not found" text, as an empty failure.
-                let artist = match &state.artist {
-                    Load::Ready(None) => Load::Failed(String::new()),
-                    Load::Ready(Some(d)) => Load::Ready(d.clone()),
-                    Load::Idle => Load::Idle,
-                    Load::Loading => Load::Loading,
-                    Load::Failed(e) => Load::Failed(e.clone()),
-                };
                 art_rows(&mut rows);
+                let artist = join(state.artist.clone(), &state.genius_artist);
                 document(s, width, &artist, "No artist info found", &mut rows);
             }
         }
@@ -606,6 +609,14 @@ fn lyrics<S: TextSurface>(state: &State, s: &S, width: u16, rows: &mut Vec<Row>)
     sung
 }
 
+/// Adds the Genius details, when they are loaded, to a loaded document.
+fn join(doc: Load<Doc>, genius: &Load<Option<Genius>>) -> Load<Doc> {
+    match (doc, genius) {
+        (Load::Ready(doc), Load::Ready(Some(genius))) => Load::Ready(with_genius(doc, genius)),
+        (doc, _) => doc,
+    }
+}
+
 /// Adds the rows of a song or artist document.
 fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, rows: &mut Vec<Row>) {
     let doc = match load {
@@ -613,7 +624,7 @@ fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, row
             rows.push(Row::new("Searching…", PLAIN));
             return;
         }
-        Load::Failed(e) if e.is_empty() => {
+        Load::Ready(d) if d.is_empty() => {
             rows.push(Row::new(none, PLAIN));
             return;
         }
@@ -624,7 +635,10 @@ fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, row
         Load::Ready(d) => d,
     };
     let label_width = 16;
-    for (n, block) in doc.iter().enumerate() {
+    // The links of all sections go together at the end.
+    let (links, body): (Vec<&Block>, Vec<&Block>) =
+        doc.iter().partition(|b| matches!(b, Block::Source(_)));
+    for (n, block) in body.iter().enumerate() {
         match block {
             Block::Heading(t) => {
                 if n > 0 {
@@ -641,18 +655,24 @@ fn document<S: TextSurface>(s: &S, width: u16, load: &Load<Doc>, none: &str, row
                 }
             }
             Block::Text(t) => {
-                rows.extend(wrap(s, t, width).into_iter().map(|p| Row::new(p, PLAIN)));
-            }
-            Block::Source(url) => {
-                // A run of links has a blank line before it.
-                if n > 0 && !matches!(doc[n - 1], Block::Source(_)) {
+                // A note such as "No story found" stands apart from
+                // the fields above it.
+                if n > 0 && matches!(body[n - 1], Block::Field(..)) {
                     rows.push(Row::new("", PLAIN));
                 }
-                let mut row = Row::new(url.clone(), FAINT);
-                row.action = Some(Action::Open(url.clone()));
-                rows.push(row);
+                rows.extend(wrap(s, t, width).into_iter().map(|p| Row::new(p, PLAIN)));
             }
+            Block::Source(_) => {}
         }
+    }
+    for (n, link) in links.into_iter().enumerate() {
+        let Block::Source(url) = link else { continue };
+        if n == 0 && !body.is_empty() {
+            rows.push(Row::new("", PLAIN));
+        }
+        let mut row = Row::new(url.clone(), FAINT);
+        row.action = Some(Action::Open(url.clone()));
+        rows.push(row);
     }
 }
 
@@ -824,6 +844,32 @@ mod tests {
     }
 
     #[test]
+    fn the_artist_view_shows_the_genius_text_alone() {
+        let mut state = state(false);
+        state.art = None;
+        state.status = Some(Default::default());
+        state.track = Some(crate::net::Track {
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            duration: None,
+        });
+        state.view = View::Artist;
+        state.artist = Load::Ready(Doc::new());
+        state.genius_artist = Load::Ready(Some(Genius {
+            about: Some("A band.".into()),
+            fields: Vec::new(),
+            url: "https://genius.com/artists/Band".into(),
+        }));
+        let (screen, _) = render(&mut state);
+        let rows: Vec<String> = (0..screen.size().height)
+            .map(|y| text(&screen, y))
+            .collect();
+        assert!(rows.iter().any(|r| r.trim() == "A band."));
+        assert!(!rows.iter().any(|r| r.contains("No artist info found")));
+    }
+
+    #[test]
     fn the_artist_photo_is_the_first_block_of_the_artist_view() {
         let mut state = state(true);
         state.view = View::Artist;
@@ -834,7 +880,7 @@ mod tests {
             album: None,
             duration: None,
         });
-        state.artist = Load::Failed(String::new());
+        state.artist = Load::Ready(Doc::new());
         // A wide photo, so that it is 38 columns by 2 rows.
         let photo = image::RgbImage::new(16, 2);
         state.photo.art = Some(images::test_art(images::PHOTO, photo));
@@ -926,6 +972,31 @@ mod tests {
         // The family emoji is one grapheme, so it is cut as a whole.
         let family = "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b";
         assert_eq!(fit(&screen, family, 4), "a…");
+    }
+
+    #[test]
+    fn notes_stand_apart_and_the_links_go_last() {
+        let screen = Screen::new(Vec::new(), (40, 10));
+        let doc = vec![
+            Block::Text("Song by Queen".into()),
+            Block::Field("Album", "Jazz".into()),
+            Block::Source("https://a".into()),
+            Block::Text("No story found".into()),
+            Block::Source("https://b".into()),
+        ];
+        let mut rows = Vec::new();
+        document(&screen, 40, &Load::Ready(doc), "", &mut rows);
+        let rows: Vec<_> = rows.iter().map(|r| r.text.trim_end()).collect();
+        let want = [
+            "Song by Queen",
+            "Album           Jazz",
+            "",
+            "No story found",
+            "",
+            "https://a",
+            "https://b",
+        ];
+        assert_eq!(rows, want);
     }
 
     #[test]

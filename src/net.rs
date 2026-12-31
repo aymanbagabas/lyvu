@@ -6,6 +6,8 @@
 //! - Stories and biographies: Wikipedia, through the Wikidata site links.
 //! - Album artwork: the iTunes Search API.
 //! - Artist photos: Wikidata (P18), then Deezer.
+//! - Genius, when `LYVU_GENIUS_TOKEN` is set: the "About" text of the song
+//!   and the artist, and the song details that the other sources do not have.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -44,9 +46,24 @@ pub enum Block {
 pub type Doc = Vec<Block>;
 
 /// The field names, so that a cached document gets the same names.
-const FIELDS: [&str; 16] = [
-    "Artist", "Album", "Released", "Length", "Lyricist", "Composer", "Writer", "Producer", "Genre",
-    "Label", "Type", "Born", "Formed", "Died", "Ended", "From",
+const FIELDS: [&str; 17] = [
+    "Artist",
+    "Featuring",
+    "Album",
+    "Released",
+    "Length",
+    "Lyricist",
+    "Composer",
+    "Writer",
+    "Producer",
+    "Genre",
+    "Label",
+    "Type",
+    "Born",
+    "Formed",
+    "Died",
+    "Ended",
+    "From",
 ];
 
 /// A [`Block`] as the cache keeps it, with an owned field name.
@@ -77,14 +94,14 @@ impl<'de> Deserialize<'de> for Block {
     }
 }
 
-/// The note in a song document when Wikipedia failed.
-const STORY_FAILED: &str = "The story did not load. Press r to try again.";
+/// The note in a document when a source failed.
+const PARTIAL: &str = "Some details did not load. Press R to try again.";
 
 /// Tells if a source failed while the document was made, so that the
 /// document must not go in the cache.
 pub fn is_partial(doc: &Doc) -> bool {
     doc.iter()
-        .any(|b| matches!(b, Block::Text(t) if t == STORY_FAILED))
+        .any(|b| matches!(b, Block::Text(t) if t == PARTIAL))
 }
 
 /// Tells if a document has facts, and not only a "not found" message.
@@ -107,9 +124,20 @@ fn agent() -> &'static ureq::Agent {
 
 /// Returns `None` for a 404 response.
 fn get_json(url: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
+    get_json_with(url, query, &[])
+}
+
+fn get_json_with(
+    url: &str,
+    query: &[(&str, &str)],
+    headers: &[(&str, &str)],
+) -> Result<Option<Value>> {
     let mut req = agent().get(url);
     for (k, v) in query {
         req = req.query(*k, *v);
+    }
+    for (k, v) in headers {
+        req = req.header(*k, *v);
     }
     let mut resp = req.call().map_err(|e| e.to_string())?;
     match resp.status().as_u16() {
@@ -331,10 +359,8 @@ pub fn song(track: &Track) -> Result<Doc> {
             doc.push(Block::Text(story));
             doc.push(Block::Source(url));
         }
-        Some(Err(_)) => doc.push(Block::Text(STORY_FAILED.into())),
-        _ => doc.push(Block::Text(
-            "No story is known for this song. Wikipedia has no article for it.".into(),
-        )),
+        Some(Err(_)) => doc.push(Block::Text(PARTIAL.into())),
+        _ => {}
     }
     doc.push(Block::Source(wikidata_url(main)));
     Ok(doc)
@@ -786,7 +812,6 @@ fn keep<T>(r: Result<Option<T>>, complete: &mut bool) -> Option<T> {
 /// Adds the MusicBrainz details to a song document.
 pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
     let mut doc = doc.unwrap_or_default();
-    let has = |label: &str| has_field(&doc, label);
     let has_story = has_heading(&doc, STORY);
 
     let title = clean_title(&track.title);
@@ -877,15 +902,16 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
         names = dedup(names);
         names.join(", ")
     };
-    let (lyricist, composer) = (people("lyricist"), people("composer"));
-    let writer = people("writer");
-    let producer = people("producer");
-    extra.field("Lyricist", lyricist.clone());
-    extra.field("Composer", composer.clone());
-    if lyricist.is_empty() && composer.is_empty() && !has("Lyricist") && !has("Composer") {
-        extra.field("Writer", writer);
+    // Lyricist and Composer come before Writer: `fill` drops the writer when
+    // one of them is known.
+    for (name, kind) in [
+        ("Lyricist", "lyricist"),
+        ("Composer", "composer"),
+        ("Writer", "writer"),
+        ("Producer", "producer"),
+    ] {
+        extra.field(name, people(kind));
     }
-    extra.field("Producer", producer);
     extra.field("Genre", genres(&full["genres"]));
     if !has_story {
         extra.story =
@@ -1000,10 +1026,11 @@ const LISTS: [&str; 6] = [
     "Lyricist", "Composer", "Writer", "Producer", "Genre", "Label",
 ];
 
-/// Adds MusicBrainz details to a Wikidata document. A list field gets the
-/// names that it does not have. Another field keeps the Wikidata value, and
-/// gets the MusicBrainz value only when it is missing. Returns `true` when
-/// it adds a detail.
+/// Adds the details of another source (MusicBrainz or Genius) to a
+/// document. A list field gets the names that it does not have. Another
+/// field keeps its value, and gets the new value only when it is missing. A
+/// writer adds nothing to a lyricist or a composer, so it is not added then.
+/// Returns `true` when it adds a detail.
 fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
     let mut added = false;
     // A document with no facts holds only a "not found" message.
@@ -1023,6 +1050,9 @@ fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
             |i| i + 1,
         );
     for (name, value) in extra.fields {
+        if name == "Writer" && (has_field(doc, "Lyricist") || has_field(doc, "Composer")) {
+            continue;
+        }
         let old = doc.iter_mut().find_map(|b| match b {
             Block::Field(l, v) if *l == name => Some(v),
             _ => None,
@@ -1053,19 +1083,13 @@ fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
         }
     }
 
-    // Sections go before the links at the end, and the members go before
-    // the biography.
-    let tail = |doc: &Doc| {
-        doc.iter()
-            .rposition(|b| !matches!(b, Block::Source(_)))
-            .map_or(0, |i| i + 1)
-    };
+    // The members go before the biography.
     if !extra.members.is_empty() {
         if !has_heading(doc, "Members") {
             let at = doc
                 .iter()
                 .position(|b| matches!(b, Block::Heading(h) if h == story_heading))
-                .unwrap_or_else(|| tail(doc));
+                .unwrap_or(doc.len());
             doc.insert(at, Block::Heading("Members".into()));
         }
         let start = doc
@@ -1106,8 +1130,7 @@ fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
         }
     }
     if let Some((story, url)) = extra.story.filter(|_| !has_heading(doc, story_heading)) {
-        doc.retain(|b| !matches!(b, Block::Text(t) if t.starts_with("No story is known")));
-        let at = tail(doc);
+        let at = doc.len();
         let section = [
             Block::Heading(story_heading.into()),
             Block::Text(story),
@@ -1117,17 +1140,10 @@ fn fill(doc: &mut Doc, extra: Extra, story_heading: &str) -> bool {
         added = true;
     }
     if added {
-        if !doc.iter().any(|b| matches!(b, Block::Heading(_)))
-            && story_heading == STORY
-            && !doc
-                .iter()
-                .any(|b| matches!(b, Block::Text(t) if t.starts_with("No story")))
-        {
-            doc.push(Block::Text(
-                "No story is known for this song. Wikipedia has no article for it.".into(),
-            ));
+        let source = Block::Source(extra.source);
+        if !doc.contains(&source) {
+            doc.push(source);
         }
-        doc.push(Block::Source(extra.source));
     }
     added
 }
@@ -1223,6 +1239,139 @@ fn credit(v: &Value) -> String {
 
 fn lucene(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// -- Genius -----------------------------------------------------------------
+
+/// The Genius details of a song or an artist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Genius {
+    /// The "About" text. Its paragraphs are on separate lines.
+    pub about: Option<String>,
+    /// Fields that fill the gaps of the other sources.
+    pub fields: Doc,
+    /// The Genius page.
+    pub url: String,
+}
+
+/// The heading of the Genius text.
+const ABOUT: &str = "About";
+
+fn genius(token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+    let auth = format!("Bearer {token}");
+    let url = format!("https://api.genius.com/{path}");
+    match get_json_with(&url, query, &[("Authorization", &auth)]) {
+        Err(e) if e.ends_with("HTTP 401") => Err("the Genius token is not valid".into()),
+        r => Ok(r?.map(|v| v["response"].clone()).unwrap_or_default()),
+    }
+}
+
+/// The search hits that are songs.
+fn genius_hits(found: &Value) -> impl Iterator<Item = &Value> {
+    found["hits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["type"] == "song")
+        .map(|h| &h["result"])
+}
+
+/// Genius gives `?` when a song or an artist has no "About" text.
+fn genius_about(item: &Value) -> Option<String> {
+    let about = item["description"]["plain"].as_str()?.trim();
+    (!about.is_empty() && about != "?").then(|| about.to_owned())
+}
+
+pub fn genius_song(token: &str, track: &Track) -> Result<Option<Genius>> {
+    let title = clean_title(&track.title);
+    let artist = first_artist(&track.artist);
+    let found = genius(token, "search", &[("q", &format!("{artist} {title}"))])?;
+    let Some(id) = genius_hits(&found)
+        .find(|r| {
+            same(&clean_title(&text(&r["title"])), &title)
+                && (artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist))
+        })
+        .and_then(|r| r["id"].as_u64())
+    else {
+        return Ok(None);
+    };
+    let song = genius(token, &format!("songs/{id}"), &[("text_format", "plain")])?;
+    Ok(song["song"]
+        .is_object()
+        .then(|| genius_song_from(&song["song"])))
+}
+
+fn genius_song_from(song: &Value) -> Genius {
+    let names = |v: &Value| {
+        let names = v.as_array().into_iter().flatten().map(|a| text(&a["name"]));
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let mut fields = Vec::new();
+    push(&mut fields, "Featuring", names(&song["featured_artists"]));
+    push(&mut fields, "Album", text(&song["album"]["name"]));
+    push(&mut fields, "Released", text(&song["release_date"]));
+    push(&mut fields, "Writer", names(&song["writer_artists"]));
+    push(&mut fields, "Producer", names(&song["producer_artists"]));
+    Genius {
+        about: genius_about(song),
+        fields,
+        url: text(&song["url"]),
+    }
+}
+
+/// Searches for the artist by the full name, then by the first name of a
+/// list such as "Queen & David Bowie".
+pub fn genius_artist(token: &str, track: &Track) -> Result<Option<Genius>> {
+    let name = track.artist.as_str();
+    let first = first_artist(name);
+    for name in std::iter::once(name).chain((first != name).then_some(first)) {
+        let found = genius(token, "search", &[("q", name)])?;
+        let id = genius_hits(&found)
+            .map(|r| &r["primary_artist"])
+            .find(|a| same(&text(&a["name"]), name))
+            .and_then(|a| a["id"].as_u64());
+        if let Some(id) = id {
+            let artist = genius(token, &format!("artists/{id}"), &[("text_format", "plain")])?;
+            let artist = &artist["artist"];
+            return Ok(genius_about(artist).map(|about| Genius {
+                about: Some(about),
+                fields: Vec::new(),
+                url: text(&artist["url"]),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Adds the Genius details to a song or artist document. The "About" text
+/// goes before the other sections. The fields go through `fill`, so a list
+/// field gets the names that it does not have, and another field gets the
+/// Genius value only when it is missing.
+pub fn with_genius(mut doc: Doc, genius: &Genius) -> Doc {
+    if let Some(about) = &genius.about {
+        let at = doc
+            .iter()
+            .position(|b| matches!(b, Block::Heading(_)))
+            .unwrap_or(doc.len());
+        // A blank line goes between the paragraphs.
+        let lines = about.lines().map(str::trim).filter(|l| !l.is_empty());
+        let paragraphs = lines.flat_map(|l| [Block::Text(String::new()), Block::Text(l.into())]);
+        let mut section = vec![Block::Heading(ABOUT.into())];
+        section.extend(paragraphs.skip(1));
+        section.push(Block::Source(genius.url.clone()));
+        doc.splice(at..at, section);
+    }
+    let fields = genius.fields.iter().filter_map(|b| match b {
+        Block::Field(name, value) => Some((*name, value.clone())),
+        _ => None,
+    });
+    let extra = Extra {
+        fields: fields.collect(),
+        source: genius.url.clone(),
+        ..Extra::default()
+    };
+    fill(&mut doc, extra, STORY);
+    doc
 }
 
 // -- Helpers ----------------------------------------------------------------
@@ -1428,6 +1577,91 @@ mod tests {
             deezer_pick(&serde_json::json!({"error": {}}), "Simon"),
             None
         );
+    }
+
+    #[test]
+    fn reads_a_genius_song() {
+        let song = serde_json::json!({
+            "url": "https://genius.com/Queen-dont-stop-me-now-lyrics",
+            "description": {"plain": "First part.\n\nSecond part."},
+            "album": {"name": "Jazz"},
+            "release_date": "1979-01-26",
+            "featured_artists": [],
+            "writer_artists": [{"name": "Freddie Mercury"}],
+            "producer_artists": [{"name": "Queen"}, {"name": "Roy Thomas Baker"}],
+        });
+        let genius = genius_song_from(&song);
+        assert_eq!(genius.about.as_deref(), Some("First part.\n\nSecond part."));
+        assert_eq!(
+            genius.fields,
+            [
+                Block::Field("Album", "Jazz".into()),
+                Block::Field("Released", "1979-01-26".into()),
+                Block::Field("Writer", "Freddie Mercury".into()),
+                Block::Field("Producer", "Queen, Roy Thomas Baker".into()),
+            ]
+        );
+        let empty = serde_json::json!({"description": {"plain": "?"}});
+        assert_eq!(genius_song_from(&empty).about, None);
+    }
+
+    #[test]
+    fn adds_genius_details_to_a_document() {
+        let url = "https://genius.com/x";
+        let doc = vec![
+            Block::Field("Album", "Jazz".into()),
+            Block::Field("Composer", "Freddie Mercury".into()),
+            Block::Field("Producer", "Roy Thomas Baker".into()),
+            Block::Heading(STORY.into()),
+            Block::Text("Story.".into()),
+            Block::Source("https://en.wikipedia.org/wiki/X".into()),
+            Block::Source("https://www.wikidata.org/wiki/Q1".into()),
+        ];
+        let genius = Genius {
+            about: Some("First.\n\nSecond.".into()),
+            fields: vec![
+                Block::Field("Album", "Other".into()),
+                Block::Field("Writer", "Freddie Mercury".into()),
+                Block::Field("Producer", "Queen".into()),
+            ],
+            url: url.into(),
+        };
+        assert_eq!(
+            with_genius(doc, &genius),
+            [
+                Block::Field("Album", "Jazz".into()),
+                Block::Field("Composer", "Freddie Mercury".into()),
+                Block::Field("Producer", "Roy Thomas Baker, Queen".into()),
+                Block::Heading(ABOUT.into()),
+                Block::Text("First.".into()),
+                Block::Text(String::new()),
+                Block::Text("Second.".into()),
+                Block::Source(url.into()),
+                Block::Heading(STORY.into()),
+                Block::Text("Story.".into()),
+                Block::Source("https://en.wikipedia.org/wiki/X".into()),
+                Block::Source("https://www.wikidata.org/wiki/Q1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn adds_a_writer_only_with_no_lyricist_or_composer() {
+        let writer = |fields: Vec<(&'static str, String)>| {
+            let mut doc = vec![Block::Field("Album", "Jazz".into())];
+            let extra = Extra {
+                fields,
+                source: "https://x".into(),
+                ..Extra::default()
+            };
+            fill(&mut doc, extra, STORY);
+            has_field(&doc, "Writer")
+        };
+        assert!(writer(vec![("Writer", "B".into())]));
+        assert!(!writer(vec![
+            ("Lyricist", "A".into()),
+            ("Writer", "B".into())
+        ]));
     }
 
     #[test]

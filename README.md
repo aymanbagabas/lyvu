@@ -25,8 +25,9 @@ you playback controls, with the keyboard or the mouse.
 - **Synced lyrics** from [LRCLIB](https://lrclib.net). The sung line is bold.
   When LRCLIB has word times, the words turn bold one by one.
 - **The story of the song** and **the biography of the artist** from
-  [Wikipedia](https://en.wikipedia.org), with credits, albums, dates, genres,
-  and band members from [Wikidata](https://www.wikidata.org) and
+  [Wikipedia](https://en.wikipedia.org) and [Genius](https://genius.com),
+  with credits, albums, dates, genres, and band members from
+  [Wikidata](https://www.wikidata.org) and
   [MusicBrainz](https://musicbrainz.org).
 - **Album artwork and artist photos.** Terminals with the kitty graphics
   protocol show the images. Other terminals show them with half blocks.
@@ -172,6 +173,14 @@ Press `1`, `2`, or `3`, or click the view name in the status bar.
 In terminals that support pointer shapes, the pointer becomes a hand over a
 clickable item.
 
+## Configuration
+
+Lyvu reads these environment variables:
+
+| Variable | What it does |
+|---|---|
+| `LYVU_GENIUS_TOKEN` | A [Genius API](https://genius.com/api-clients) access token. With it, the song and artist views show the Genius "About" text and, for a song, the details that the other sources do not have. |
+
 ## Credits
 
 - [nowplaying](https://github.com/aymanbagabas/nowplaying) finds and controls
@@ -182,7 +191,7 @@ clickable item.
 - [Lyvi](https://github.com/ok100/lyvi/tree/legacy) and
   [glyr](https://github.com/sahib/glyr) gave the idea.
 - The lyrics, the details, and the images come from LRCLIB, Wikidata,
-  Wikipedia, MusicBrainz, the iTunes Search API, and Deezer.
+  Wikipedia, MusicBrainz, Genius, the iTunes Search API, and Deezer.
 
 ## License
 

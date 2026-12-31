@@ -123,6 +123,15 @@ pub enum Load<T> {
     Failed(String),
 }
 
+impl<T> Load<T> {
+    /// Makes the load start again when `now` is true or when it is in flight.
+    fn reset(&mut self, now: bool) {
+        if now || matches!(self, Load::Loading) {
+            *self = Load::Idle;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Lyrics,
@@ -156,6 +165,8 @@ enum Fetched {
     ArtistMore(Doc),
     Art(Result<Option<images::Art>, String>),
     Photo(Result<Option<images::Art>, String>),
+    /// The Genius details for the song view or the artist view.
+    Genius(View, Result<Option<net::Genius>, String>),
 }
 
 /// The photo of the artist. It stays while the tracks have the same artist.
@@ -209,7 +220,12 @@ pub struct State {
     live: Arc<AtomicU64>,
     pub lyrics: Load<Option<Lyrics>>,
     pub song: Load<Doc>,
-    pub artist: Load<Option<Doc>>,
+    /// No artist found is an empty document.
+    pub artist: Load<Doc>,
+    pub genius_song: Load<Option<net::Genius>>,
+    pub genius_artist: Load<Option<net::Genius>>,
+    /// The Genius API token. Without it, Genius is not used.
+    genius_token: Option<Arc<str>>,
     pub view: View,
     pub scroll: [usize; 3],
     pub follow: bool,
@@ -256,6 +272,12 @@ impl State {
             lyrics: Load::Idle,
             song: Load::Idle,
             artist: Load::Idle,
+            genius_song: Load::Idle,
+            genius_artist: Load::Idle,
+            genius_token: std::env::var("LYVU_GENIUS_TOKEN")
+                .ok()
+                .map(|t| t.trim().into())
+                .filter(|t: &Arc<str>| !t.is_empty()),
             view: View::Lyrics,
             scroll: [0; 3],
             follow: true,
@@ -385,6 +407,8 @@ impl State {
                 self.lyrics = Load::Idle;
                 self.song = Load::Idle;
                 self.artist = Load::Idle;
+                self.genius_song = Load::Idle;
+                self.genius_artist = Load::Idle;
                 self.scroll = [0; 3];
                 self.follow = true;
                 self.offset_ms = 0;
@@ -408,6 +432,9 @@ impl State {
         let refresh = std::mem::take(&mut self.refresh);
         let key = cache::track_key(&track);
         let writer = |kind| cache::Writer::new(kind, key.clone(), generation, self.live.clone());
+        let artist_key = track.artist.to_lowercase();
+        let artist_writer =
+            |kind| cache::Writer::new(kind, artist_key.clone(), generation, self.live.clone());
         if std::mem::take(&mut self.art_wanted)
             && let Some(id) = self.active.clone()
         {
@@ -430,15 +457,33 @@ impl State {
             self.lyrics = Load::Loading;
             let (track, cache) = (track.clone(), writer("lyrics"));
             spawn(&self.tx, generation, move || {
-                if !refresh && let Some(hit) = cache.load() {
-                    return Fetched::Lyrics(Ok(Some(hit.value)));
-                }
-                let r = net::lyrics(&track);
-                if let Ok(Some(lyrics)) = &r {
-                    cache.store(lyrics, true);
-                }
-                Fetched::Lyrics(r)
+                Fetched::Lyrics(cached(&cache, refresh, || net::lyrics(&track)))
             });
+        }
+        if let Some(token) = self.genius_token.clone() {
+            type Fetch = fn(&str, &Track) -> Result<Option<net::Genius>, String>;
+            let genius = match self.view {
+                View::Song => Some((
+                    &mut self.genius_song,
+                    writer("genius-song"),
+                    net::genius_song as Fetch,
+                )),
+                View::Artist if !track.artist.is_empty() => Some((
+                    &mut self.genius_artist,
+                    artist_writer("genius-artist"),
+                    net::genius_artist as Fetch,
+                )),
+                _ => None,
+            };
+            if let Some((load, cache, fetch)) = genius
+                && let Load::Idle = load
+            {
+                *load = Load::Loading;
+                let (track, view) = (track.clone(), self.view);
+                spawn(&self.tx, generation, move || {
+                    Fetched::Genius(view, cached(&cache, refresh, || fetch(&token, &track)))
+                });
+            }
         }
         // Song and artist: the cache, or Wikidata, shows first. Then
         // MusicBrainz, which is slow, fills the gaps. Only a document from
@@ -479,16 +524,11 @@ impl State {
                 });
             }
             View::Artist if matches!(self.artist, Load::Idle) && track.artist.is_empty() => {
-                self.artist = Load::Ready(None);
+                self.artist = Load::Ready(Doc::new());
             }
             View::Artist if matches!(self.artist, Load::Idle) => {
                 self.artist = Load::Loading;
-                let cache = cache::Writer::new(
-                    "artist",
-                    track.artist.to_lowercase(),
-                    generation,
-                    self.live.clone(),
-                );
+                let cache = artist_writer("artist");
                 spawn_each(&self.tx, generation, move |send| {
                     #[derive(serde::Serialize, serde::Deserialize)]
                     struct Found {
@@ -562,9 +602,18 @@ impl State {
         match fetched {
             Fetched::Lyrics(r) => self.lyrics = done(r),
             Fetched::Song(r) => self.song = done(r),
-            Fetched::Artist(r) => self.artist = done(r),
+            Fetched::Artist(r) => self.artist = done(r.map(Option::unwrap_or_default)),
             Fetched::SongMore(doc) => self.song = Load::Ready(doc),
-            Fetched::ArtistMore(doc) => self.artist = Load::Ready(Some(doc)),
+            Fetched::ArtistMore(doc) => self.artist = Load::Ready(doc),
+            Fetched::Genius(view, r) => {
+                if let Err(e) = &r {
+                    self.say(format!("Genius: {e}"));
+                }
+                match view {
+                    View::Song => self.genius_song = done(r),
+                    _ => self.genius_artist = done(r),
+                }
+            }
             // A failure keeps the artwork that shows, if any.
             Fetched::Art(Ok(art)) => {
                 self.art = art;
@@ -585,15 +634,11 @@ impl State {
         self.refresh = true;
         self.art_wanted = true;
         let view = self.view;
-        if view == View::Lyrics || matches!(self.lyrics, Load::Loading) {
-            self.lyrics = Load::Idle;
-        }
-        if view == View::Song || matches!(self.song, Load::Loading) {
-            self.song = Load::Idle;
-        }
-        if view == View::Artist || matches!(self.artist, Load::Loading) {
-            self.artist = Load::Idle;
-        }
+        self.lyrics.reset(view == View::Lyrics);
+        self.song.reset(view == View::Song);
+        self.genius_song.reset(view == View::Song);
+        self.artist.reset(view == View::Artist);
+        self.genius_artist.reset(view == View::Artist);
         if view == View::Artist {
             self.photo.reload();
         }
@@ -678,6 +723,23 @@ fn load_art(
             download(key, &|| net::artwork_url(track))
         }
     }
+}
+
+/// Loads a value from the cache, or else with `load`. A value that is found
+/// goes in the cache. After `R` (`refresh`), the cache is not read.
+fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
+    cache: &cache::Writer,
+    refresh: bool,
+    load: impl FnOnce() -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
+    if !refresh && let Some(hit) = cache.load() {
+        return Ok(Some(hit.value));
+    }
+    let r = load();
+    if let Ok(Some(value)) = &r {
+        cache.store(value, true);
+    }
+    r
 }
 
 /// Loads the photo of the artist: from the cache, else from Wikidata, else

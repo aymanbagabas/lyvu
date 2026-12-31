@@ -18,6 +18,10 @@ The first release.
   Wikipedia, and MusicBrainz.
 - An artist view with the biography and the band members of the artist,
   from the same sources.
+- With a token in `LYVU_GENIUS_TOKEN`, the song and artist views show the
+  "About" text from [Genius](https://genius.com) before the other sections,
+  and, for a song, Genius adds the details that the other sources do not
+  have.
 - The album artwork and a photo of the artist. Terminals with the kitty
   graphics protocol show the images. Other terminals show their colors with
   half blocks.
