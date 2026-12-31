@@ -746,7 +746,7 @@ fn load_image(
     send: &dyn Fn(Result<Option<images::Art>, String>),
 ) {
     let hit = (!refresh)
-        .then(|| cache.load_bytes().and_then(|d| decode(&d).ok()))
+        .then(|| cache.load_image().and_then(|d| decode(&d).ok()))
         .flatten();
     let cached = hit.is_some();
     if cached {
@@ -761,7 +761,7 @@ fn load_image(
         });
         match found {
             Ok(Some((data, art))) => {
-                cache.store_bytes(&data);
+                cache.store_image(&data);
                 return send(Ok(Some(art)));
             }
             Ok(None) => {}

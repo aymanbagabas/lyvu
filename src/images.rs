@@ -329,6 +329,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_webp_and_gif_images() {
+        for format in [ImageFormat::WebP, ImageFormat::Gif] {
+            let mut data = Vec::new();
+            image::RgbaImage::new(2, 2)
+                .write_to(&mut Cursor::new(&mut data), format)
+                .unwrap();
+            assert!(decode(&data, COVER).is_ok(), "{format:?}");
+        }
+    }
+
+    #[test]
     fn decodes_a_4x4_image_into_half_blocks() {
         let color = |x: u32, y: u32| (x as u8 * 60, y as u8 * 60, 200 - x as u8 * 10);
         let image = RgbImage::from_fn(4, 4, |x, y| {

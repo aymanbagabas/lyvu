@@ -1,9 +1,10 @@
 //! A disk cache for lyrics, song, and artist details, and images.
 //!
 //! Each entry is a JSON file in the user cache directory. An image entry
-//! is the image file as it was downloaded. Only results that were found go
-//! in the cache. A load shows the entry first, then asks the web again and
-//! replaces it. `R` skips the entry.
+//! is the image file as it was downloaded, with the extension of its type:
+//! `.jpg`, `.png`, `.webp`, or `.gif`. Only results that were found go in the
+//! cache. A load shows the entry first, then asks the web again and replaces
+//! it. `R` skips the entry.
 //! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
 //! the cache does not grow without limit.
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use image::ImageFormat;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,14 @@ use crate::net::Track;
 /// Change this when the format of a cached type changes. Entries of other
 /// versions are not read, and are removed when they are unused for long.
 const VERSION: &str = "v1";
+
+/// The image types that the cache keeps, with their file extensions.
+const IMAGES: [(ImageFormat, &str); 4] = [
+    (ImageFormat::Jpeg, "jpg"),
+    (ImageFormat::Png, "png"),
+    (ImageFormat::WebP, "webp"),
+    (ImageFormat::Gif, "gif"),
+];
 
 /// The time after which an unused entry is removed.
 const UNUSED: Duration = Duration::from_secs(90 * 24 * 60 * 60);
@@ -62,19 +72,34 @@ impl Writer {
         }
     }
 
-    /// Reads a file entry, such as an image.
-    pub fn load_bytes(&self) -> Option<Vec<u8>> {
-        let path = path(self.kind, &self.key, "bin")?;
-        let data = fs::read(&path).ok()?;
-        touch(&path);
-        Some(data)
+    /// Reads an image entry.
+    pub fn load_image(&self) -> Option<Vec<u8>> {
+        IMAGES.iter().find_map(|(_, ext)| {
+            let path = path(self.kind, &self.key, ext)?;
+            let data = fs::read(&path).ok()?;
+            touch(&path);
+            Some(data)
+        })
     }
 
-    pub fn store_bytes(&self, data: &[u8]) {
-        if self.current.load(Ordering::Relaxed) == self.generation
-            && let Some(path) = path(self.kind, &self.key, "bin")
-        {
-            write(&path, data);
+    /// Writes an image entry as a file of its type, such as `.jpg`, and
+    /// removes the entry of another type. An unknown type is not written.
+    pub fn store_image(&self, data: &[u8]) {
+        let Ok(format) = image::guess_format(data) else {
+            return;
+        };
+        if self.current.load(Ordering::Relaxed) != self.generation {
+            return;
+        }
+        for (f, ext) in IMAGES {
+            let Some(path) = path(self.kind, &self.key, ext) else {
+                return;
+            };
+            if f == format {
+                write(&path, data);
+            } else {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -204,6 +229,44 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_entry_keeps_one_file_of_its_type() {
+        let key = format!("test-{}", std::process::id());
+        let cache = Writer::new("test-images", key.clone(), 0, Arc::new(AtomicU64::new(0)));
+        let file = |format| {
+            let mut data = Vec::new();
+            image::DynamicImage::new_rgb8(1, 1)
+                .write_to(&mut std::io::Cursor::new(&mut data), format)
+                .unwrap();
+            data
+        };
+        let order = [
+            ImageFormat::Jpeg,
+            ImageFormat::Png,
+            ImageFormat::WebP,
+            ImageFormat::Gif,
+        ];
+        for format in order.into_iter().chain([ImageFormat::Jpeg]) {
+            let data = file(format);
+            cache.store_image(&data);
+            assert_eq!(cache.load_image(), Some(data), "{format:?}");
+            let kept: Vec<_> = IMAGES
+                .iter()
+                .filter(|(_, ext)| path("test-images", &key, ext).is_some_and(|p| p.exists()))
+                .map(|(f, _)| *f)
+                .collect();
+            assert_eq!(kept, [format]);
+        }
+        // Remove only the files of this key. Another test run can use the
+        // directory, so it goes only when it is empty.
+        for (_, ext) in IMAGES {
+            if let Some(file) = path("test-images", &key, ext) {
+                let _ = fs::remove_file(&file);
+                let _ = file.parent().map(fs::remove_dir);
+            }
+        }
+    }
 
     #[test]
     fn the_tracks_of_an_album_share_the_art_key() {
