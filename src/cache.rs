@@ -236,6 +236,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_image_entry_keeps_one_file_of_its_type() {
+        let key = format!("test-{}", std::process::id());
+        let cache = Writer::new("test-images", key.clone(), 0, Arc::new(AtomicU64::new(0)));
+        let file = |format| {
+            let mut data = Vec::new();
+            image::DynamicImage::new_rgb8(1, 1)
+                .write_to(&mut std::io::Cursor::new(&mut data), format)
+                .unwrap();
+            data
+        };
+        let order = [
+            ImageFormat::Jpeg,
+            ImageFormat::Png,
+            ImageFormat::WebP,
+            ImageFormat::Gif,
+        ];
+        for format in order.into_iter().chain([ImageFormat::Jpeg]) {
+            let data = file(format);
+            cache.store_image(&data);
+            assert_eq!(cache.load_image(), Some(data), "{format:?}");
+            let kept: Vec<_> = IMAGES
+                .iter()
+                .filter(|(_, ext)| path("test-images", &key, ext).is_some_and(|p| p.exists()))
+                .map(|(f, _)| *f)
+                .collect();
+            assert_eq!(kept, [format]);
+        }
+        if let Some(dir) =
+            path("test-images", &key, "").and_then(|p| p.parent().map(Path::to_owned))
+        {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
     fn prunes_only_unused_entries() {
         let dir = std::env::temp_dir().join(format!("lyvu-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
