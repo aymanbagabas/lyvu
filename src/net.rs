@@ -545,22 +545,23 @@ pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
     Ok(found.and_then(|f| deezer_cover_pick(&f, track)))
 }
 
-/// The album cover of the first hit of the track. For an album without a
+/// The first album cover of the hits of the track. For an album without a
 /// cover, Deezer gives an address with an empty hash, such as
 /// `/images/cover//1000x1000-...`.
 fn deezer_cover_pick(found: &Value, track: &Track) -> Option<String> {
-    let hit = *same_track(
+    let hits = same_track(
         track,
         &found["data"],
         |r| &r["title"],
         |r| &r["artist"]["name"],
-    )
-    .first()?;
-    ["cover_xl", "cover_big"]
-        .iter()
-        .filter_map(|k| hit["album"][*k].as_str())
-        .find(|url| !url.contains("/cover//"))
-        .map(str::to_owned)
+    );
+    hits.into_iter().find_map(|hit| {
+        ["cover_xl", "cover_big"]
+            .iter()
+            .filter_map(|k| hit["album"][*k].as_str())
+            .find(|url| !url.contains("/cover//"))
+            .map(str::to_owned)
+    })
 }
 
 /// Finds a photo of the artist in Wikidata (P18), as an address on
@@ -1604,6 +1605,8 @@ mod tests {
         let found = serde_json::json!({"data": [
             {"title": "Mrs. Robinson", "artist": {"name": "The Lemonheads"},
              "album": {"cover_xl": "https://x/images/cover/a/1000x1000.jpg"}},
+            {"title": "Mrs. Robinson", "artist": {"name": "Simon & Garfunkel"},
+             "album": {"cover_xl": "https://x/images/cover//1000x1000.jpg"}},
             {"title": "Mrs. Robinson (Remastered)", "artist": {"name": "Simon & Garfunkel"},
              "album": {"cover_xl": "https://x/images/cover//1000x1000.jpg",
                        "cover_big": "https://x/images/cover/b/500x500.jpg"}},

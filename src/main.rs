@@ -720,10 +720,15 @@ fn load_art(
         Some(art) => Ok(Some(art)),
         None => {
             let key = format!("{}\n{}", track.artist, track.title).to_lowercase();
-            // When iTunes has no artwork, or it fails, try Deezer.
+            // When iTunes has no artwork, or it fails, try Deezer. When
+            // Deezer has none either, keep the iTunes error, so that a
+            // failure keeps the artwork that shows.
             match download(key.clone(), &|| net::artwork_url(track)) {
                 Ok(Some(art)) => Ok(Some(art)),
-                _ => download(key, &|| net::deezer_cover(track)),
+                itunes => match download(key, &|| net::deezer_cover(track)) {
+                    Ok(None) => itunes,
+                    deezer => deezer,
+                },
             }
         }
     }
