@@ -1,0 +1,113 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # Publish an existing release to crates.io again, for example after a
+  # registry failure. GoReleaser is skipped because its artifacts exist.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  goreleaser:
+    if: github.event_name == 'push'
+    # A macOS runner: the macOS binaries build natively, because nowplaying-rs
+    # compiles mediaremote-adapter with xcrun clang. zigbuild cross-compiles
+    # the Linux and Windows targets from here.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Zig is the cross linker and C compiler that cargo-zigbuild drives.
+      # GoReleaser's before hook installs cargo-zigbuild.
+      - uses: mlugg/setup-zig@v2
+
+      # The release notes are the section of CHANGELOG.md for the tag.
+      - name: Read the release notes
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          version="${TAG#v}"
+          awk -v v="$version" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' > "$notes"
+          if ! grep -q . "$notes"; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          echo "NOTES=$notes" >> "$GITHUB_ENV"
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean --release-notes=${{ env.NOTES }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A PAT with write access to aymanbagabas/homebrew-tap.
+          TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+
+      # Keep the archives for a week, for debugging.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dist
+          path: dist/
+          retention-days: 7
+
+  crates:
+    needs: goreleaser
+    # Runs after a successful release, or alone on a manual dispatch.
+    if: ${{ !cancelled() && (needs.goreleaser.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    # Trusted publishing (OIDC) gives a short-lived token, so no
+    # CARGO_REGISTRY_TOKEN secret is necessary. The first version of the
+    # crate must be published by hand before trusted publishing works.
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: crates-io-auth
+
+      # crates.io does not accept git dependencies. `cargo publish` drops the
+      # git source of nowplaying-rs and uses its `version` from crates.io,
+      # and 0.1.1 does not have the shuffle and repeat API that lyvu uses.
+      # Before the first publish, change nowplaying-rs in Cargo.toml from the
+      # git rev to a crates.io version (0.1.2 or later), and update Cargo.lock.
+      #
+      # Skip a version that exists, so that a re-run after a publish works.
+      - name: Publish to crates.io
+        run: |
+          version="${TAG#v}"
+          status=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -A 'lyvu release (github.com/aymanbagabas/lyvu)' \
+            "https://crates.io/api/v1/crates/lyvu/$version")
+          if [ "$status" = 200 ]; then
+            echo "lyvu $version is on crates.io already"
+            exit 0
+          fi
+          cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}

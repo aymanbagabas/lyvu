@@ -9,6 +9,8 @@ readme = "README.md"
 description = "Lyrics, song stories, and artist details for the song that plays now"
 keywords = ["lyrics", "music", "tui", "terminal", "now-playing"]
 categories = ["command-line-utilities", "multimedia::audio"]
+# Release and development files that the crate does not need.
+exclude = ["/.github/", "/.goreleaser.yaml", "/AGENTS.md", "/assets/"]
 
 [dependencies]
 base64 = "0.23.1"
@@ -19,3 +21,41 @@ serde_json = "1"
 serde_norway = "0.9"
 uncurses = "0.0.14"
 ureq = { version = "3", features = ["json"] }
+
+# `cargo binstall lyvu` uses the GoReleaser archives. Their names follow
+# `archives.name_template` in .goreleaser.yaml, which uses Go names for the OS
+# and the architecture, so each target is mapped here. The Linux archives have
+# a static musl binary, which runs on gnu and musl hosts. Other targets build
+# from source.
+[package.metadata.binstall]
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_darwin_amd64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_darwin_arm64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_linux_amd64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_linux_arm64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_linux_amd64.tar.gz"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_linux_arm64.tar.gz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_windows_amd64.zip"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_windows_amd64.zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_windows_arm64.zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-gnullvm]
+pkg-url = "{ repo }/releases/download/v{ version }/lyvu_{ version }_windows_arm64.zip"

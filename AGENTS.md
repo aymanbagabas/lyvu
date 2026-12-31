@@ -137,6 +137,19 @@ Lyvu sends playback commands to real players.
 - When you add a key or a mouse action, update `KEYS` or `MOUSE` in
   `src/main.rs`, which feed the help screen, and the tables in `README.md`.
 
+## Release
+
+- A `v*` tag runs `.github/workflows/release.yml`. GoReleaser builds the
+  binaries, makes the GitHub release, and updates the formula in
+  `aymanbagabas/homebrew-tap`. Then the workflow publishes the crate to
+  crates.io.
+- Before a tag, set the version in `Cargo.toml`, and give its section in
+  `CHANGELOG.md` the date. The release notes are that section.
+- crates.io does not accept git dependencies. `nowplaying-rs` must be a
+  crates.io version before the first publish.
+- Run `goreleaser release --snapshot --clean --skip=publish` to try the
+  release build without a publish.
+
 ## Conventions
 
 - Commits use [Conventional Commits](https://www.conventionalcommits.org/),

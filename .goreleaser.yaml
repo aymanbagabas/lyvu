@@ -1,0 +1,98 @@
+# GoReleaser config for lyvu. It builds lyvu with cargo and cargo-zigbuild,
+# and publishes archives, checksums, and a Homebrew formula. CI needs zig and
+# cargo-zigbuild, plus a TAP_GITHUB_TOKEN secret with write access to the
+# aymanbagabas/homebrew-tap repo. See .github/workflows/release.yml.
+version: 2
+
+project_name: lyvu
+
+before:
+  hooks:
+    - rustup default stable
+    - cargo install --locked cargo-zigbuild
+    # Fail early when the tag and the package version disagree (real releases
+    # only).
+    - >-
+      sh -c '{{ if .IsSnapshot }}true{{ else }}grep -q "^version = \"{{ .Version }}\"" Cargo.toml
+      || { echo "Cargo.toml version != tag {{ .Version }}"; exit 1; }{{ end }}'
+
+builds:
+  # macOS builds natively (command: build, not the default zigbuild), because
+  # nowplaying-rs compiles the mediaremote-adapter Objective-C sources with
+  # xcrun clang and links Apple frameworks, which zig does not ship. This job
+  # runs on a macOS runner and cross-builds the other targets below.
+  - id: darwin
+    builder: rust
+    binary: lyvu
+    command: build
+    targets:
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+    flags:
+      - --release
+      - --locked
+
+  # zigbuild also gives the C compiler that aws-lc-sys (rustls in ureq) needs
+  # for each target.
+  - id: cross
+    builder: rust
+    binary: lyvu
+    # Linux ships static musl binaries, which run on any distribution, also
+    # on old glibc versions and on Alpine. Windows uses the gnu (mingw) target.
+    targets:
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+      - x86_64-pc-windows-gnu
+      # Rust has no aarch64 mingw target, so Windows arm64 uses gnullvm.
+      - aarch64-pc-windows-gnullvm
+    flags:
+      - --release
+      - --locked
+
+archives:
+  - id: lyvu
+    formats: [tar.gz]
+    # Stable names, so that cargo-binstall can find the archives. See
+    # [package.metadata.binstall] in Cargo.toml.
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+      - CHANGELOG.md
+      # The macOS binary embeds mediaremote-adapter (through nowplaying-rs),
+      # and its BSD-3-Clause license must ship with the binary.
+      - LICENSE-mediaremote-adapter
+
+checksum:
+  name_template: "checksums.txt"
+
+# The release workflow gives the section of CHANGELOG.md for the tag as the
+# release notes (--release-notes). Do not set changelog.disable, because it
+# also skips the release notes file.
+
+brews:
+  - name: lyvu
+    repository:
+      owner: aymanbagabas
+      name: homebrew-tap
+      branch: master
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    directory: "."
+    homepage: https://github.com/aymanbagabas/lyvu
+    description: Lyrics, song stories, and artist details for the song that plays now
+    license: MIT
+    install: |
+      bin.install "lyvu"
+    commit_author:
+      name: Ayman Bagabas
+      email: ayman.bagabas@gmail.com
+    test: |
+      system "#{bin}/lyvu", "--version"
+
+release:
+  github:
+    owner: aymanbagabas
+    name: lyvu
