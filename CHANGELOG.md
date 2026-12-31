@@ -36,9 +36,12 @@ The first release.
 - Full mouse support: click a lyrics line to seek to it, click or drag the
   progress bar, click the buttons, the view name, the artwork, and links,
   and turn the wheel to scroll or seek.
-- A disk cache of the lyrics, the details, and the images. `R` loads the
-  view again and updates the cache. Lyvu removes entries that it did not use
-  for 90 days.
+- A disk cache of the lyrics, the details, and the images. The key is the
+  artist and the title that the player gives. A cached result shows at once,
+  then Lyvu asks the web again and shows the newer result. When the web
+  fails, the cached result stays. `R` loads the view again without the cache
+  and updates the cache. Lyvu removes entries that it did not use for 90
+  days.
 - `--list` shows the players. `--player NAME` follows one player.
 - A layout for short screens. On two rows, a mini view shows the artwork,
   the title, the artist, the time, and the playback buttons.

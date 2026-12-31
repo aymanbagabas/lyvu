@@ -65,10 +65,9 @@ Lyvu sends playback commands to real players.
 - Send the `User-Agent` in `src/net.rs` with each request. LRCLIB and
   Wikimedia require an app name, a version, and a link.
 - MusicBrainz is slow and often answers 503. Never make a view wait for it.
-  The view thread sends the Wikidata document first, then calls
-  `net::song_more` or `net::artist_more` and sends the merged document as
-  `Fetched::SongMore` or `Fetched::ArtistMore`. When MusicBrainz fails, the
-  view stays as it is, with no message.
+  Without a cache entry, the view thread sends the Wikidata document first.
+  Then it calls `net::song_more` or `net::artist_more` and sends the merged
+  document. When MusicBrainz fails, the view stays as it is, with no message.
 - `musicbrainz()` keeps 1.1 s between requests and tries a 503 again, up to
   5 times. Use the MusicBrainz ID from Wikidata (P434) for a lookup by ID,
   because a search is busy more often.
@@ -105,24 +104,33 @@ Lyvu sends playback commands to real players.
 
 ## Cache
 
+- The key of a track is the artist and the title that the player gives, in
+  lowercase (`cache::track_key`). The album and the length are not in the
+  key. The artist entries and the photo use the artist alone. The artwork
+  uses the artist and the album, so the tracks of an album share one image
+  (`cache::art_key`). Without an album, it uses the key of the track.
+- The cache is a source. A load sends the cached value at once, then asks
+  the web. A value that the web finds goes in the cache and replaces the
+  value that shows. When the web fails or finds nothing, the cached value
+  stays. Without a cached value, the view shows the result or the error.
 - Cache only results that were found. Never cache "not found" or a failure.
   A song document with `net::is_partial` (Wikipedia failed) is not cached,
   and nothing is cached when Wikidata failed.
 - An entry does not expire. `R` sets `State::refresh`, and the next load
   skips the cache and writes each new result over the old entry.
+- The artwork comes from the player, else from iTunes
+  (`net::artwork_url`), else from Deezer (`net::deezer_cover`). The artist
+  photo comes from Wikidata, else from Deezer. A source that has no image,
+  or whose image fails, gives the turn to the next one (`load_image`).
 - `cache::prune` runs when Lyvu starts. It removes entries whose file time
   is older than 90 days. `cache::load` updates the file time, so the time
   tells when the entry was used last.
-- A song or artist entry is incomplete when MusicBrainz, or a lookup in
-  `net::song_more` or `net::artist_more`, failed (`net::More::complete`). A
-  view from an incomplete entry shows at once, then tries MusicBrainz again,
-  and marks the entry complete when all lookups answer.
 - Workers write through `cache::Writer`. It drops the writes of a load that
   `R` or a new track replaced, so an old worker cannot overwrite newer data.
 - The worker threads read and write the cache. The UI thread never waits
   for the disk.
-- Change `cache::VERSION` when the JSON format of `Lyrics` or `Block`
-  changes. The old entries are then not read, and `prune` removes them.
+- Change `cache::VERSION` when the JSON format of an entry, `Lyrics`, or
+  `Block` changes. The old entries are then not read, and `prune` removes them.
 
 ## Interface
 
