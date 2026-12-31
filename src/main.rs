@@ -523,9 +523,9 @@ impl State {
                         send(Fetched::Song(r));
                     }
                     let full = match net::song_more(&track, doc.clone()) {
-                        Ok(more) => more.or(doc),
-                        Err(_) if cached => None,
-                        Err(_) => doc,
+                        Ok((more, all)) if all || !cached => more.or(doc),
+                        _ if cached => None,
+                        _ => doc,
                     };
                     if let Some(full) = full {
                         if ok {
@@ -564,9 +564,9 @@ impl State {
                     }
                     let name = if doc.is_some() { name } else { first };
                     let full = match net::artist_more(name, doc.clone()) {
-                        Ok(more) => more.or(doc),
-                        Err(_) if cached => None,
-                        Err(_) => doc,
+                        Ok((more, all)) if all || !cached => more.or(doc),
+                        _ if cached => None,
+                        _ => doc,
                     };
                     if let Some(full) = full {
                         if ok {

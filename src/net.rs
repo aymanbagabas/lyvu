@@ -781,10 +781,11 @@ impl Extra {
     }
 }
 
-/// Adds the MusicBrainz details to a song document. The result is `None`
-/// when MusicBrainz adds nothing. A failed lookup fails the whole result, so
-/// that a cached document with all the details stays.
-pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
+/// Adds the MusicBrainz details to a song document. The document is `None`
+/// when MusicBrainz adds nothing. The flag is `false` when a later lookup
+/// failed: the document then has only the details that loaded, and a cached
+/// document with all the details must stay.
+pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)> {
     let mut doc = doc.unwrap_or_default();
     let has_story = has_heading(&doc, STORY);
 
@@ -826,7 +827,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
                 .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
         });
     let Some(rec) = rec else {
-        return Ok(None);
+        return Ok((None, true));
     };
 
     let id = text(&rec["id"]);
@@ -858,10 +859,12 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
         .flatten()
         .find(|r| r["type"] == "performance")
         .map(|r| text(&r["work"]["id"]));
+    let mut all = true;
     let work = work
-        .map(|w| musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]))
-        .transpose()?
-        .flatten()
+        .and_then(|w| {
+            let r = musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]);
+            keep(r, &mut all)
+        })
         .unwrap_or_default();
     let people = |kind: &str| {
         let mut names: Vec<String> = [&full["relations"], &work["relations"]]
@@ -886,17 +889,22 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
     }
     extra.field("Genre", genres(&full["genres"]));
     if !has_story {
-        extra.story = wikidata_link(&work["relations"])
-            .map(|q| story_of(&q))
-            .transpose()?
-            .flatten();
+        extra.story = wikidata_link(&work["relations"]).and_then(|q| keep(story_of(&q), &mut all));
     }
 
-    Ok(fill(&mut doc, extra, STORY).then_some(doc))
+    Ok((fill(&mut doc, extra, STORY).then_some(doc), all))
+}
+
+/// The value of a lookup. A failed lookup gives `None` and clears `all`.
+fn keep<T>(r: Result<Option<T>>, all: &mut bool) -> Option<T> {
+    r.unwrap_or_else(|_| {
+        *all = false;
+        None
+    })
 }
 
 /// Adds the MusicBrainz details to an artist document, as `song_more` does.
-pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
+pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<(Option<Doc>, bool)> {
     let mut doc = doc.unwrap_or_default();
     let person = doc
         .iter()
@@ -923,7 +931,7 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
             });
             match hit {
                 Some(hit) => text(&hit["id"]),
-                None => return Ok(None),
+                None => return Ok((None, true)),
             }
         }
     };
@@ -933,7 +941,7 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
     )?
     .unwrap_or_default();
     if a.is_null() {
-        return Ok(None);
+        return Ok((None, true));
     }
 
     let person = person || a["type"] == "Person";
@@ -981,14 +989,12 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
             (name.clone(), format!("{name}{years}{roles}"))
         })
         .collect();
+    let mut all = true;
     if !has_heading(&doc, BIOGRAPHY) {
-        extra.story = wikidata_link(&a["relations"])
-            .map(|q| story_of(&q))
-            .transpose()?
-            .flatten();
+        extra.story = wikidata_link(&a["relations"]).and_then(|q| keep(story_of(&q), &mut all));
     }
 
-    Ok(fill(&mut doc, extra, BIOGRAPHY).then_some(doc))
+    Ok((fill(&mut doc, extra, BIOGRAPHY).then_some(doc), all))
 }
 
 const STORY: &str = "The story";
