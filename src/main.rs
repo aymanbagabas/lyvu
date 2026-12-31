@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 use nowplaying::{
     Artwork, Client, Event as PlayerEvent, PlaybackStatus, Player, Repeat, Status, Watch,
 };
+use uncurses::ansi::ctrl::REQUEST_PRIMARY_DA;
 use uncurses::ansi::winop::REQUEST_WINDOW_PIXEL_SIZE;
 use uncurses::buffer::Bounded;
 use uncurses::event::{Event, Key, MouseButton};
+use uncurses::probe::Probe;
 use uncurses::program::{MouseTracking, Program, ProgramOptions, StdioProgram};
 use uncurses::terminal::Terminal;
 
@@ -223,7 +225,8 @@ pub struct State {
     pub offset_ms: i64,
     /// Set by `R`: the next load skips the cache.
     refresh: bool,
-    pub graphics: images::Graphics,
+    /// The terminal shows kitty images.
+    pub kitty: bool,
     pub art: Option<images::Art>,
     pub photo: Photo,
     /// The size of a cell in pixels (width, height), for the shape of the
@@ -262,7 +265,7 @@ impl State {
             scrub: None,
             offset_ms: 0,
             refresh: false,
-            graphics: images::Graphics::default(),
+            kitty: false,
             art: None,
             photo: Photo::default(),
             cell: CELL,
@@ -733,9 +736,43 @@ struct App {
     watch_retry: Instant,
     state: State,
     rx: Receiver<(u64, Fetched)>,
+    /// The primary device attributes requests with no reply yet. Each
+    /// query batch ends with one, and the terminal answers in order.
+    fences: usize,
+    /// The terminal did not answer the graphics query yet.
+    querying: bool,
 }
 
 impl App {
+    /// Sends a primary device attributes request after the queries before
+    /// it, so that the exit can wait for their replies.
+    fn fence<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(REQUEST_PRIMARY_DA)?;
+        self.fences += 1;
+        Ok(())
+    }
+
+    /// Takes the reply to a query batch, and tells whether the event was
+    /// one. The first reply also ends the graphics query.
+    fn take_fence(&mut self, event: &Event) -> bool {
+        if !matches!(event, Event::PrimaryDeviceAttributes(_)) || self.fences == 0 {
+            return false;
+        }
+        self.fences -= 1;
+        self.querying = false;
+        true
+    }
+
+    /// Takes the reply to the graphics query, and tells whether the event
+    /// was one.
+    fn take_graphics(&mut self, event: &Event) -> bool {
+        let Some(kitty) = images::reply(event).filter(|_| self.querying) else {
+            return false;
+        };
+        self.state.kitty |= kitty;
+        true
+    }
+
     fn poll(&mut self) {
         while let Some(watch) = &mut self.watch {
             match watch.next_timeout(Duration::ZERO) {
@@ -903,7 +940,7 @@ impl App {
 
     /// Returns `false` to quit.
     fn on_event(&mut self, event: Event, height: u16) -> bool {
-        if self.state.graphics.take(&event) {
+        if self.take_graphics(&event) {
             return true;
         }
         if self.state.expanded {
@@ -1211,21 +1248,22 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Waits for the replies to the graphics query, so that they do not go to
-/// the shell after Lyvu stops. Then deletes the kitty image.
-fn quit(program: &mut StdioProgram, graphics: &mut images::Graphics) -> io::Result<()> {
+/// Waits for the replies to the queries, so that they do not go to the
+/// shell after Lyvu stops. Then deletes the kitty image.
+fn quit(program: &mut StdioProgram, app: &mut App) -> io::Result<()> {
     // A terminal answers in some milliseconds. The limit is for a terminal
     // that does not answer at all.
     let end = Instant::now() + Duration::from_secs(1);
-    while graphics.querying {
+    while app.fences > 0 {
         let Some(left) = end.checked_duration_since(Instant::now()) else {
             break;
         };
         if let Some(event) = program.read_event_timeout(left)? {
-            graphics.take(&event);
+            app.take_graphics(&event);
+            app.take_fence(&event);
         }
     }
-    if graphics.kitty {
+    if app.state.kitty {
         images::delete(program.screen_mut())?;
         program.screen_mut().flush()?;
     }
@@ -1239,6 +1277,8 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
         player: None,
         watch: Some(watch),
         watch_retry: Instant::now(),
+        fences: 0,
+        querying: false,
         state: State::new(pinned, tx),
         rx,
     };
@@ -1262,7 +1302,15 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
             Some(cell) => app.state.cell = cell,
             None => program.screen_mut().write_all(REQUEST_WINDOW_PIXEL_SIZE)?,
         }
-        app.state.graphics.query(program.screen_mut())?;
+        // The capability queries end with the DA1 request that also ends the
+        // graphics query. On its reply, the program turns on what the
+        // terminal supports: synchronized output, which also lets the
+        // renderer scroll, grapheme clusters, in-band resize, and true color.
+        images::query(program.screen_mut())?;
+        app.querying = true;
+        let probe = Probe::new(program.env());
+        let mut caps = Some(probe.query_capabilities(program.screen_mut(), false)?);
+        app.fence(program.screen_mut())?;
         let mut title = String::new();
         let mut hand = false;
         loop {
@@ -1312,7 +1360,7 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
                             Some(cell) => app.state.cell = cell,
                             None => {
                                 program.request_window_pixel_size()?;
-                                app.state.graphics.fence(program.screen_mut())?;
+                                app.fence(program.screen_mut())?;
                             }
                         }
                     }
@@ -1325,9 +1373,17 @@ fn run(client: Client, watch: Watch, pinned: Option<String>) -> io::Result<()> {
                     }
                     _ => {}
                 }
+                if let Some(c) = &mut caps {
+                    c.record(&event);
+                }
+                let fence = app.take_fence(&event);
+                // The first reply ends the capability queries.
+                if fence && let Some(c) = caps.take() {
+                    program.apply_defaults(&c)?;
+                }
                 let height = program.screen().height();
-                if !app.on_event(event, height) {
-                    return quit(&mut program, &mut app.state.graphics);
+                if !fence && !app.on_event(event, height) {
+                    return quit(&mut program, &mut app);
                 }
                 match program.try_read_event()? {
                     Some(next) => event = next,

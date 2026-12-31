@@ -286,54 +286,25 @@ pub fn delete<W: Write>(w: &mut W) -> io::Result<()> {
     Ok(())
 }
 
-/// What the terminal tells about the kitty graphics protocol.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Graphics {
-    /// The terminal shows kitty images.
-    pub kitty: bool,
-    /// The replies to [`query`](Self::query) did not all come yet.
-    pub querying: bool,
+/// Asks for the kitty graphics protocol with a 1×1 image. The caller ends
+/// the query with a primary device attributes request. All terminals answer
+/// that request, and they answer in order.
+pub fn query<W: Write>(w: &mut W) -> io::Result<()> {
+    write_kitty_graphics(w, &[&format!("a=q,i={COVER},s=1,v=1,f=24")], b"AAAA")
 }
 
-impl Graphics {
-    /// Asks for the kitty graphics protocol with a 1×1 image, then sends a
-    /// primary device attributes request. All terminals answer the second
-    /// request, and they answer in order, so its reply ends the query.
-    pub fn query<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
-        write_kitty_graphics(w, &[&format!("a=q,i={COVER},s=1,v=1,f=24")], b"AAAA")?;
-        w.write_all(b"\x1b[c")?;
-        self.querying = true;
-        Ok(())
-    }
-
-    /// Asks for the DA1 reply, so that the exit waits for the replies to
-    /// the queries before it.
-    pub fn fence<W: Write>(&mut self, w: &mut W) -> io::Result<()> {
-        w.write_all(b"\x1b[c")?;
-        self.querying = true;
-        Ok(())
-    }
-
-    /// Takes a reply to the query, and tells whether the event was one.
-    pub fn take(&mut self, event: &Event) -> bool {
-        if !self.querying {
-            return false;
+/// Tells whether the terminal shows kitty images, when the event is the
+/// reply to [`query`].
+pub fn reply(event: &Event) -> Option<bool> {
+    match event {
+        Event::KittyGraphics { options, payload }
+            if options
+                .iter()
+                .any(|(k, v)| k == "i" && *v == COVER.to_string()) =>
+        {
+            Some(payload == b"OK")
         }
-        match event {
-            Event::KittyGraphics { options, payload }
-                if options
-                    .iter()
-                    .any(|(k, v)| k == "i" && *v == COVER.to_string()) =>
-            {
-                self.kitty |= payload == b"OK";
-                true
-            }
-            Event::PrimaryDeviceAttributes(_) => {
-                self.querying = false;
-                true
-            }
-            _ => false,
-        }
+        _ => None,
     }
 }
 
@@ -475,35 +446,15 @@ mod tests {
     }
 
     #[test]
-    fn the_kitty_reply_upgrades_until_the_attributes_come() {
+    fn reads_only_the_kitty_reply_to_the_query() {
         let kitty = |id: &str, payload: &[u8]| Event::KittyGraphics {
             options: vec![("i".into(), id.into())],
             payload: payload.to_vec(),
         };
-        let da1 = Event::PrimaryDeviceAttributes(vec![Some(62), Some(22)]);
-        let run = |events: &[Event]| {
-            let mut g = Graphics::default();
-            g.query(&mut Vec::new()).unwrap();
-            let taken: Vec<bool> = events.iter().map(|e| g.take(e)).collect();
-            (g, taken)
-        };
-        let done = |kitty| Graphics {
-            kitty,
-            querying: false,
-        };
-
-        let (g, taken) = run(&[Event::FocusIn, kitty("108", b"OK"), da1.clone()]);
-        assert_eq!((g, taken), (done(true), vec![false, true, true]));
-
-        let (g, _) = run(&[kitty("108", b"ENOTSUPPORTED:"), da1.clone()]);
-        assert_eq!(g, done(false));
-
-        // A reply for another image does not count, and a late reply is not
-        // taken.
-        let (g, taken) = run(&[kitty("7", b"OK"), da1.clone(), kitty("108", b"OK")]);
-        assert_eq!((g, taken), (done(false), vec![false, true, false]));
-
-        let (g, _) = run(&[Event::FocusIn]);
-        assert!(g.querying && !g.kitty);
+        assert_eq!(reply(&Event::FocusIn), None);
+        // A reply for another image does not count.
+        assert_eq!(reply(&kitty("7", b"OK")), None);
+        assert_eq!(reply(&kitty("108", b"ENOTSUPPORTED:")), Some(false));
+        assert_eq!(reply(&kitty("108", b"OK")), Some(true));
     }
 }

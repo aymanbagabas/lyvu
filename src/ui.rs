@@ -163,7 +163,7 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
     let width = w - 2;
     let lay = layout(state, h);
     let (top, height) = lay.body;
-    let kitty = state.graphics.kitty;
+    let kitty = state.kitty;
     if lay.header > 0 {
         let mut x = 1;
         // The header artwork needs both header rows and room for text after
@@ -745,7 +745,7 @@ mod tests {
         let mut state = State::new(None, std::sync::mpsc::channel().0);
         let image = image::RgbImage::from_fn(4, 4, |x, y| image::Rgb([x as u8, y as u8, 9]));
         state.art = Some(images::test_art(images::COVER, image));
-        state.graphics.kitty = kitty;
+        state.kitty = kitty;
         state
     }
 
