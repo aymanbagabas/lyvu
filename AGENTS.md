@@ -120,6 +120,11 @@ Lyvu sends playback commands to real players.
   artist) at the top, the text with a one-column margin, then the progress bar and the
   status bar. These four rows stay in place, and only the text scrolls. `h`
   hides them.
+- The header has two rows in each view: the title, then the artist.
+- On a short screen, `ui::layout` drops parts in this order: the empty line,
+  the text, the progress bar, the status bar, then the second header row.
+  Without the status bar, the time and the playback buttons go at the right
+  of the header, and the header artwork shows in each view.
 - Lyrics lines that are sung are regular, and lines to come are faint. The
   sung line is bold. With word times, its sung words are bold and the rest
   is faint.

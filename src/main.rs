@@ -1028,7 +1028,7 @@ impl App {
     }
 
     fn on_key(&mut self, key: &Key, height: u16) -> bool {
-        let page = ui::body(&self.state, height).1.max(1) as isize;
+        let page = ui::layout(&self.state, height).body.1.max(1) as isize;
         let s = &mut self.state;
         if key.matches_any(["q", "ctrl+c"]) {
             return false;

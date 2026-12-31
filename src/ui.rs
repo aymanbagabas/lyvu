@@ -8,10 +8,14 @@
 //! large over the screen. The artist photo shows at the top of the artist
 //! view.
 //!
+//! On a short screen, the parts that matter least go first. On two rows,
+//! the mini view shows only the header, with the time and the playback
+//! buttons at the right.
+//!
 //! Each clickable part adds a [`Target`] while it is drawn, so the mouse
 //! acts on what the last frame showed.
 
-use nowplaying::PlaybackStatus;
+use nowplaying::{PlaybackStatus, Status};
 use uncurses::cell::Cell;
 use uncurses::style::{AttrFlags, Style};
 use uncurses::text::TextSurface;
@@ -41,40 +45,73 @@ pub fn header(state: &State) -> String {
     }
 }
 
-/// The first row and the number of rows of the text, on a screen `h` rows
-/// high. The header stays at the top, and the progress bar and the status
-/// bar stay at the bottom. The text scrolls between them. In the lyrics
-/// view, an empty line goes under the two header lines.
-pub fn body(state: &State, h: u16) -> (u16, u16) {
-    if !state.bars || h <= 4 {
-        (0, h)
-    } else if state.view == View::Lyrics && h > 5 {
-        (3, h - 5)
-    } else {
-        (2, h - 4)
+/// Where the parts of the screen go.
+pub struct Layout {
+    /// The number of header rows: 0, 1, or 2.
+    pub header: u16,
+    /// The first row and the number of rows of the text.
+    pub body: (u16, u16),
+    /// Whether the progress bar shows, on the row over the status bar or
+    /// on the last row.
+    pub progress: bool,
+    /// Whether the status bar shows on the last row. Without it, the time
+    /// and the playback buttons go at the right of the header.
+    pub status: bool,
+}
+
+/// The layout of a screen `h` rows high. The two header rows stay at the
+/// top, and the progress bar and the status bar stay at the bottom. The
+/// text scrolls between them, under an empty line. On a short screen, the
+/// parts that matter least go first: the empty line, the text, the
+/// progress bar, the status bar, then the second header row.
+pub fn layout(state: &State, h: u16) -> Layout {
+    if !state.bars {
+        return Layout {
+            header: 0,
+            body: (0, h),
+            progress: false,
+            status: false,
+        };
+    }
+    let header = 2;
+    // The empty line, one text row, the progress bar, and the status bar.
+    let mut parts = [1; 4];
+    for part in 0..parts.len() {
+        if header + parts.iter().sum::<u16>() <= h {
+            break;
+        }
+        parts[part] = 0;
+    }
+    let [gap, _, progress, status] = parts;
+    let header = header.min(h);
+    let top = header + gap;
+    Layout {
+        header,
+        body: (top, h.saturating_sub(top + progress + status)),
+        progress: progress == 1,
+        status: status == 1,
     }
 }
 
-/// Draws the header at column `x`. The lyrics view has two lines: the title
-/// in bold, then the artist in faint. The song view shows only the title, and the
-/// artist view only the artist.
-fn header_lines<S: TextSurface>(state: &State, s: &mut S, x: u16, width: u16) {
-    let or_na = |t: &str| {
-        if t.is_empty() {
-            "N/A".to_owned()
-        } else {
-            t.to_owned()
-        }
+/// Draws the header at column `x`, with the width of each row: the title
+/// in bold, then the artist in faint.
+fn header_lines<S: TextSurface>(
+    state: &State,
+    s: &mut S,
+    x: u16,
+    (first_width, second_width): (u16, u16),
+) {
+    let or_na = |t: Option<&str>| match t {
+        Some(t) if !t.is_empty() => t.to_owned(),
+        _ => "N/A".to_owned(),
     };
-    let (first, second) = match (&state.track, state.view) {
-        (None, View::Lyrics) => ("N/A".to_owned(), "N/A".to_owned()),
-        (None, _) => ("N/A".to_owned(), String::new()),
-        (Some(t), View::Lyrics) => (or_na(&t.title), or_na(&t.artist)),
-        (Some(t), View::Song) => (or_na(&t.title), String::new()),
-        (Some(t), View::Artist) => (or_na(&t.artist), String::new()),
-    };
-    put(s, x, 0, width, &first, Style::new().bold());
-    put(s, x, 1, width, &second, Style::new().faint());
+    let track = state.track.as_ref();
+    let title = or_na(track.map(|t| t.title.as_str()));
+    let artist = or_na(track.map(|t| t.artist.as_str()));
+    put(s, x, 0, first_width, &title, Style::new().bold());
+    if second_width > 0 {
+        put(s, x, 1, second_width, &artist, Style::new().faint());
+    }
 }
 
 /// One row of the text, which can act on a click.
@@ -112,7 +149,7 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
     s.clear();
     state.targets.clear();
     let (w, h) = (s.width(), s.height());
-    if w < 10 || h < 2 {
+    if w < 10 || h == 0 {
         return;
     }
     if state.help {
@@ -121,24 +158,35 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
     }
     // Lyvi pads the text by one column on each side.
     let width = w - 2;
-    let bars = state.bars && h > 4;
-    let (top, height) = body(state, h);
-    // The header artwork needs room for some text after it.
+    let lay = layout(state, h);
+    let (top, height) = lay.body;
     let kitty = state.graphics.kitty;
-    // Only the lyrics view has the header artwork. The song view shows it
-    // large in the body.
-    let header_art = bars && w >= 24 && state.view == View::Lyrics;
-    match &mut state.art {
-        Some(art) if header_art => {
+    if lay.header > 0 {
+        let mut x = 1;
+        // The header artwork needs both header rows and room for text after
+        // it. The song view shows it large in the body, so only the lyrics
+        // view and the mini view have it.
+        if lay.header == 2
+            && w >= 24
+            && (state.view == View::Lyrics || !lay.status)
+            && let Some(art) = &mut state.art
+        {
             art.draw(s, kitty, Place::Header, (1, 0), images::HEADER);
             let (cols, rows) = images::HEADER;
-            for y in 0..rows {
-                target(state, 1, y, cols, Action::Art);
+            // A click shows it large, when the text has room for it.
+            if images::expanded(0, top, w, height, art.ratio(state.cell)).is_some() {
+                for y in 0..rows {
+                    target(state, 1, y, cols, Action::Art);
+                }
             }
-            header_lines(state, s, cols + 2, width - cols - 1);
+            x += cols + 1;
         }
-        _ if bars => header_lines(state, s, 1, width),
-        _ => {}
+        let mut right = [w - 1; 2];
+        if !lay.status {
+            header_controls(state, s, lay.header, x, &mut right);
+        }
+        let second = if lay.header == 2 { right[1] - x } else { 0 };
+        header_lines(state, s, x, (right[0] - x, second));
     }
 
     let mut rows = Vec::new();
@@ -231,26 +279,67 @@ pub fn draw<S: TextSurface>(state: &mut State, s: &mut S) {
         }
     }
 
-    if bars {
+    if lay.status {
         let pos = match rows.len() {
+            _ if height == 0 => String::new(),
             n if n <= height as usize => "All".to_owned(),
             _ if scroll == 0 => "Top".to_owned(),
             _ if scroll >= max => "Bot".to_owned(),
             _ => format!("{}%", scroll * 100 / max),
         };
-        progress(state, s, w, h - 2);
         statusbar(state, s, w, h - 1, &pos);
+    }
+    if lay.progress {
+        progress(state, s, w, h - 1 - lay.status as u16);
     }
 
     if state.expanded {
-        // Nothing under the large artwork acts on the mouse.
-        state.targets.clear();
-        blur(s, w, h);
-        if let Some(art) = &mut state.art
-            && let Some((at, size)) = images::expanded(0, top, w, height, art.ratio(cell))
-        {
-            art.draw(s, kitty, Place::Expanded, at, size);
+        // The large artwork closes when the text has no room for it.
+        let fit = (state.art.as_ref())
+            .and_then(|art| images::expanded(0, top, w, height, art.ratio(cell)));
+        match (&mut state.art, fit) {
+            (Some(art), Some((at, size))) => {
+                // Nothing under the large artwork acts on the mouse.
+                state.targets.clear();
+                blur(s, w, h);
+                art.draw(s, kitty, Place::Expanded, at, size);
+            }
+            _ => state.expanded = false,
         }
+    }
+}
+
+/// Puts the playback buttons and the time at the right of the header, when
+/// the status bar does not show. With two header rows, the time goes on
+/// the first and the buttons on the second. With one, the time goes before
+/// the buttons. Each shows only with room for the header text before it.
+/// `right` is the right edge of the text on each header row, and moves to
+/// the left of what goes there.
+fn header_controls<S: TextSurface>(
+    state: &mut State,
+    s: &mut S,
+    rows: u16,
+    x: u16,
+    right: &mut [u16; 2],
+) {
+    let Some(status) = state.status.clone() else {
+        return;
+    };
+    let controls = controls(&status);
+    let bw = controls_width(s, &controls);
+    let by = usize::from(rows == 2);
+    if x + bw + 2 < right[by] {
+        let bx = right[by] - bw;
+        buttons(state, s, controls, bx, by as u16);
+        right[by] = bx - 2;
+    }
+    let time = time_label(state, &status);
+    let tw = s.str_width(&time);
+    if tw > 0 && x + tw + 2 < right[0] {
+        let tx = right[0] - tw;
+        target(state, tx, 0, tw, Action::Time);
+        s.set_str((tx, 0), &time, Style::new());
+        right[0] = tx - 2;
     }
 }
 
@@ -345,29 +434,8 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
     let Some(status) = state.status.clone() else {
         return;
     };
-    let caps = status.capabilities;
-    let dim = |on: bool| {
-        if on {
-            Style::new()
-        } else {
-            Style::new().faint()
-        }
-    };
-    let toggle = if status.playback == PlaybackStatus::Playing {
-        "||"
-    } else {
-        "|>"
-    };
-    let can_toggle = caps.toggle || caps.play || caps.pause;
-    let mut x = 0;
-    x = button(state, s, x, y, "<<", dim(caps.previous), Action::Previous) + 1;
-    x = button(state, s, x, y, toggle, dim(can_toggle), Action::Toggle) + 1;
-    x = button(state, s, x, y, ">>", dim(caps.next), Action::Next) + 2;
-    let time = match (state.shown_position(), status.metadata.duration) {
-        (Some(p), Some(d)) => format!("{} / {}", clock(p), clock(d)),
-        (Some(p), None) => clock(p),
-        _ => String::new(),
-    };
+    let mut x = buttons(state, s, controls(&status), 0, y) + 2;
+    let time = time_label(state, &status);
     // The wheel seeks on the time, but a click does nothing, so it does not
     // change under the mouse.
     let width = s.str_width(&time);
@@ -393,6 +461,66 @@ fn statusbar<S: TextSurface>(state: &mut State, s: &mut S, w: u16, y: u16, pos: 
             Some(a) => button(state, s, x, y, &text, Style::new().bold(), a),
             None => s.set_str((x, y), &text, Style::new()).x,
         };
+    }
+}
+
+/// The playback buttons: the label, the style, and the action of each.
+type Controls = [(&'static str, Style, Action); 3];
+
+/// The playback buttons for `status`. A button that the player does not
+/// support is faint.
+fn controls(status: &Status) -> Controls {
+    let caps = &status.capabilities;
+    let dim = |on: bool| {
+        if on {
+            Style::new()
+        } else {
+            Style::new().faint()
+        }
+    };
+    let toggle = if status.playback == PlaybackStatus::Playing {
+        "||"
+    } else {
+        "|>"
+    };
+    let can_toggle = caps.toggle || caps.play || caps.pause;
+    [
+        ("<<", dim(caps.previous), Action::Previous),
+        (toggle, dim(can_toggle), Action::Toggle),
+        (">>", dim(caps.next), Action::Next),
+    ]
+}
+
+/// The width of the buttons, with one space between them.
+fn controls_width<S: TextSurface>(s: &S, controls: &Controls) -> u16 {
+    let labels: u16 = controls.iter().map(|(l, ..)| s.str_width(l)).sum();
+    labels + controls.len().saturating_sub(1) as u16
+}
+
+/// Draws the buttons at `x`, with one space between them, and returns the
+/// column after them.
+fn buttons<S: TextSurface>(
+    state: &mut State,
+    s: &mut S,
+    controls: Controls,
+    mut x: u16,
+    y: u16,
+) -> u16 {
+    for (n, (label, style, action)) in controls.into_iter().enumerate() {
+        if n > 0 {
+            x += 1;
+        }
+        x = button(state, s, x, y, label, style, action);
+    }
+    x
+}
+
+/// The position and the length of the track, as in "1:07 / 5:55".
+fn time_label(state: &State, status: &Status) -> String {
+    match (state.shown_position(), status.metadata.duration) {
+        (Some(p), Some(d)) => format!("{} / {}", clock(p), clock(d)),
+        (Some(p), None) => clock(p),
+        _ => String::new(),
     }
 }
 
@@ -727,7 +855,7 @@ mod tests {
         assert!(header.attrs.contains(AttrFlags::FAINT) && !header.attrs.contains(AttrFlags::BOLD));
         // The lyrics view body is 5 rows from row 3, under the empty line,
         // so the artwork is 3 rows high.
-        assert_eq!(body(&state, 10), (3, 5));
+        assert_eq!(layout(&state, 10).body, (3, 5));
         assert_eq!(images::expanded(0, 3, 40, 5, 0.5), Some(((17, 4), (6, 3))));
         let cell = screen.cell((17, 4).into()).unwrap();
         assert_eq!(cell.content(), "\u{10EEEE}\u{305}\u{305}");
@@ -736,6 +864,23 @@ mod tests {
         let commands = String::from_utf8(commands).unwrap();
         assert!(commands.ends_with("\x1b_Ga=p,U=1,i=108,p=3,c=6,r=3,q=2\x1b\\"));
         assert!(out.contains("\x1b[2m"));
+    }
+
+    #[test]
+    fn the_artwork_cannot_show_large_on_a_short_screen() {
+        // Five rows leave one text row, which has no room for it.
+        let mut state = state(false);
+        state.expanded = true;
+        let mut screen = Screen::new(Vec::new(), (40, 5));
+        draw(&mut state, &mut screen);
+        assert!(!state.expanded);
+        let header = screen.cell((6, 0).into()).unwrap().style();
+        assert!(!header.attrs.contains(AttrFlags::FAINT));
+        // So a click on the header artwork does nothing.
+        assert!(state.target_at(2, 0).is_none());
+        // Ten rows have room, so the click works again.
+        render(&mut state);
+        assert_eq!(state.target_at(2, 0).unwrap().action, Action::Art);
     }
 
     #[test]
@@ -754,9 +899,10 @@ mod tests {
         let photo = image::RgbImage::new(16, 2);
         state.photo.art = Some(images::test_art(images::PHOTO, photo));
         let (screen, out) = render(&mut state);
-        assert!(text(&screen, 0).starts_with(" Queen "));
-        assert_eq!(text(&screen, 1).trim(), "");
-        for y in [2, 3] {
+        assert!(text(&screen, 0).starts_with(" Bohemian Rhapsody "));
+        assert!(text(&screen, 1).starts_with(" Queen "));
+        assert_eq!(text(&screen, 2).trim(), "");
+        for y in [3, 4] {
             let cell = screen.cell((1, y).into()).unwrap();
             assert!(images::is_placeholder(cell.content()));
             assert_eq!(cell.style().fg, Some(Color::Indexed(images::PHOTO)));
@@ -765,8 +911,8 @@ mod tests {
                 screen.cell((38, y).into()).unwrap().content()
             ));
         }
-        assert_eq!(text(&screen, 4).trim(), "");
-        assert!(text(&screen, 5).starts_with(" No artist info found"));
+        assert_eq!(text(&screen, 5).trim(), "");
+        assert!(text(&screen, 6).starts_with(" No artist info found"));
         assert!(out.contains(";38;5;109;58:5:4m\u{10EEEE}\u{305}\u{305}"));
         // Only the photo goes to the terminal: the album artwork does not
         // show in this view.
@@ -775,6 +921,53 @@ mod tests {
         assert!(photo.starts_with("\x1b_Ga=t,f=100,i=109,q=2,m=0;"));
         assert!(photo.ends_with("\x1b_Ga=p,U=1,i=109,p=4,c=38,r=2,q=2\x1b\\"));
         assert!(state.art.as_mut().unwrap().take_output().is_empty());
+    }
+
+    #[test]
+    fn a_short_screen_drops_the_parts_that_matter_least() {
+        let mut state = state(false);
+        let at = |state: &State, h| {
+            let l = layout(state, h);
+            (l.header, l.body, l.progress, l.status)
+        };
+        // Each view has the same layout.
+        for view in [View::Lyrics, View::Song, View::Artist] {
+            state.view = view;
+            assert_eq!(at(&state, 10), (2, (3, 5), true, true));
+            assert_eq!(at(&state, 5), (2, (2, 1), true, true));
+            assert_eq!(at(&state, 4), (2, (2, 0), true, true));
+            assert_eq!(at(&state, 3), (2, (2, 0), false, true));
+            assert_eq!(at(&state, 2), (2, (2, 0), false, false));
+            assert_eq!(at(&state, 1), (1, (1, 0), false, false));
+        }
+    }
+
+    #[test]
+    fn the_time_and_the_buttons_go_in_the_header_with_no_status_bar() {
+        let mut state = state(false);
+        state.track = Some(crate::net::Track {
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            duration: None,
+        });
+        let mut status = Status::default();
+        status.metadata.duration = Some(std::time::Duration::from_secs(355));
+        state.status = Some(status);
+        state.scrub = Some(std::time::Duration::from_secs(67));
+        // The mini view has the header artwork in each view.
+        state.view = View::Artist;
+        let mut screen = Screen::new(Vec::new(), (40, 2));
+        draw(&mut state, &mut screen);
+        assert_eq!(text(&screen, 0), " ▀▀▀▀ Song                  1:07 / 5:55 ");
+        assert_eq!(text(&screen, 1), " ▀▀▀▀ Band                     << |> >> ");
+        assert_eq!(state.target_at(32, 1).unwrap().action, Action::Previous);
+        assert_eq!(state.target_at(29, 0).unwrap().action, Action::Time);
+
+        // With one row, the time goes before the buttons.
+        let mut screen = Screen::new(Vec::new(), (40, 1));
+        draw(&mut state, &mut screen);
+        assert_eq!(text(&screen, 0), " Song             1:07 / 5:55  << |> >> ");
     }
 
     #[test]

@@ -35,6 +35,11 @@ playback buttons.
   images. In other terminals, it shows their colors with half blocks.
   Lyvu asks the terminal at start, and changes to the image when the
   terminal answers.
+- **Short screens:** as the screen gets shorter, the parts that matter
+  least go first: the empty line under the header, the text, the progress
+  bar, then the status bar. On two rows, the mini view shows the header
+  artwork, the title, and the artist, with the time and the playback
+  buttons at the right.
 - **Cache:** Lyvu keeps the lyrics, the details, and the downloaded images
   that it finds in the user cache directory (`~/Library/Caches/lyvu` on
   macOS, `$XDG_CACHE_HOME/lyvu` or `~/.cache/lyvu` on Linux, and
