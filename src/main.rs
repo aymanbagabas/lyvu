@@ -690,7 +690,7 @@ fn load_art(
     let decode = |data: &[u8]| images::decode(data, images::COVER);
     let download = |key: String, url: &dyn Fn() -> Result<Option<String>, String>| {
         let cache = cache(key);
-        if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
+        if !refresh && let Some(art) = cache.load_image().and_then(|d| decode(&d).ok()) {
             return Ok(Some(art));
         }
         let Some(url) = url()? else {
@@ -698,7 +698,7 @@ fn load_art(
         };
         let data = net::download(&url)?;
         let art = decode(&data)?;
-        cache.store_bytes(&data);
+        cache.store_image(&data);
         Ok(Some(art))
     };
     // When the player has no artwork, or it fails, try the web.
@@ -751,7 +751,7 @@ fn load_photo(
     cache: &cache::Writer,
 ) -> Result<Option<images::Art>, String> {
     let decode = |data: &[u8]| images::decode(data, images::PHOTO);
-    if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
+    if !refresh && let Some(art) = cache.load_image().and_then(|d| decode(&d).ok()) {
         return Ok(Some(art));
     }
     let mut error = None;
@@ -763,7 +763,7 @@ fn load_photo(
         });
         match found {
             Ok(Some((data, art))) => {
-                cache.store_bytes(&data);
+                cache.store_image(&data);
                 return Ok(Some(art));
             }
             Ok(None) => {}
