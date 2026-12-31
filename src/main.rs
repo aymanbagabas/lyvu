@@ -56,7 +56,10 @@ pub const KEYS: &[(&str, &str)] = &[
     ("← →", "Seek 5 seconds"),
     ("+ -", "Show the lyrics sooner or later"),
     ("p", "Follow the next player"),
-    ("R", "Load the view again, and update the cache"),
+    (
+        "R",
+        "Load the view again without the cache, and update the cache",
+    ),
     ("h", "Show or hide the header and the bars"),
     ("?", "Show or hide this help"),
     #[cfg(unix)]
@@ -158,11 +161,8 @@ impl View {
 enum Fetched {
     Lyrics(Result<Option<Lyrics>, String>),
     Song(Result<Doc, String>),
-    Artist(Result<Option<Doc>, String>),
-    /// The song document with the gaps filled from MusicBrainz.
-    SongMore(Doc),
-    /// The artist document with the gaps filled from MusicBrainz.
-    ArtistMore(Doc),
+    /// No artist found is an empty document.
+    Artist(Result<Doc, String>),
     Art(Result<Option<images::Art>, String>),
     Photo(Result<Option<images::Art>, String>),
     /// The Genius details for the song view or the artist view.
@@ -438,10 +438,9 @@ impl State {
         if std::mem::take(&mut self.art_wanted)
             && let Some(id) = self.active.clone()
         {
-            let (track, live) = (track.clone(), self.live.clone());
-            spawn(&self.tx, generation, move || {
-                let cache = |key: String| cache::Writer::new("art", key, generation, live.clone());
-                Fetched::Art(load_art(&id, &track, refresh, cache))
+            let (track, cache) = (track.clone(), writer("art"));
+            spawn(&self.tx, generation, move |send| {
+                load_art(&id, &track, refresh, &cache, &|r| send(Fetched::Art(r)))
             });
         }
         if self.view == View::Artist && std::mem::take(&mut self.photo.wanted) {
@@ -449,15 +448,24 @@ impl State {
             let (key, live) = (self.photo.artist.clone(), self.photo.live.clone());
             let cache = cache::Writer::new("photo", key, generation, live);
             let artist = track.artist.clone();
-            spawn(&self.tx, generation, move || {
-                Fetched::Photo(load_photo(&artist, refresh, &cache))
+            spawn(&self.tx, generation, move |send| {
+                let decode = |data: &[u8]| images::decode(data, images::PHOTO);
+                // Wikidata comes first, then Deezer.
+                let sources: [&dyn Fn() -> _; 2] = [&|| net::wikidata_photo(&artist), &|| {
+                    net::deezer_photo(&artist)
+                }];
+                load_image(&cache, refresh, decode, &sources, &|r| {
+                    send(Fetched::Photo(r))
+                });
             });
         }
         if let Load::Idle = self.lyrics {
             self.lyrics = Load::Loading;
             let (track, cache) = (track.clone(), writer("lyrics"));
-            spawn(&self.tx, generation, move || {
-                Fetched::Lyrics(cached(&cache, refresh, || net::lyrics(&track)))
+            spawn(&self.tx, generation, move |send| {
+                cached(&cache, refresh, &|r| send(Fetched::Lyrics(r)), || {
+                    net::lyrics(&track)
+                })
             });
         }
         if let Some(token) = self.genius_token.clone() {
@@ -480,46 +488,48 @@ impl State {
             {
                 *load = Load::Loading;
                 let (track, view) = (track.clone(), self.view);
-                spawn(&self.tx, generation, move || {
-                    Fetched::Genius(view, cached(&cache, refresh, || fetch(&token, &track)))
+                spawn(&self.tx, generation, move |send| {
+                    cached(&cache, refresh, &|r| send(Fetched::Genius(view, r)), || {
+                        fetch(&token, &track)
+                    })
                 });
             }
         }
-        // Song and artist: the cache, or Wikidata, shows first. Then
-        // MusicBrainz, which is slow, fills the gaps. Only a document from
-        // sources that all answered goes in the cache. An entry without the
-        // MusicBrainz part is incomplete, and the next load tries it again.
+        // Song and artist: the cache shows first. Without it, Wikidata
+        // shows first. Then MusicBrainz, which is slow, fills the gaps, and
+        // the full document replaces the view and the cache entry. When a
+        // source fails, a cached document stays.
         match self.view {
             View::Song if matches!(self.song, Load::Idle) => {
                 self.song = Load::Loading;
                 let cache = writer("song");
-                spawn_each(&self.tx, generation, move |send| {
-                    let (doc, ok) = match cache.load::<Doc>().filter(|_| !refresh) {
-                        Some(hit) if hit.complete => return send(Fetched::Song(Ok(hit.value))),
-                        Some(hit) => {
-                            send(Fetched::Song(Ok(hit.value.clone())));
-                            (Some(hit.value), true)
-                        }
-                        None => {
-                            let r = net::song(&track);
-                            let ok = r.as_ref().is_ok_and(|d| !net::is_partial(d));
-                            let doc = r.as_ref().ok().filter(|d| net::has_facts(d)).cloned();
-                            if let Some(doc) = doc.as_ref().filter(|_| ok) {
-                                cache.store(doc, false);
-                            }
-                            send(Fetched::Song(r));
-                            (doc, ok)
-                        }
+                spawn(&self.tx, generation, move |send| {
+                    let hit = (!refresh).then(|| cache.load::<Doc>()).flatten();
+                    let cached = hit.is_some();
+                    if let Some(doc) = hit {
+                        send(Fetched::Song(Ok(doc)));
+                    }
+                    let r = net::song(&track);
+                    // A partial document (Wikipedia failed) does not go in
+                    // the cache.
+                    let ok = r.as_ref().is_ok_and(|d| !net::is_partial(d));
+                    if cached && !ok {
+                        return;
+                    }
+                    let doc = r.as_ref().ok().filter(|d| net::has_facts(d)).cloned();
+                    if !cached {
+                        send(Fetched::Song(r));
+                    }
+                    let full = match net::song_more(&track, doc.clone()) {
+                        Ok(more) => more.or(doc),
+                        Err(_) if cached => None,
+                        Err(_) => doc,
                     };
-                    // When MusicBrainz fails, the view and the cache entry stay
-                    // as they are.
-                    if let Ok(more) = net::song_more(&track, doc.clone()) {
-                        if let Some(full) = more.doc.as_ref().or(doc.as_ref()).filter(|_| ok) {
-                            cache.store(full, more.complete);
+                    if let Some(full) = full {
+                        if ok {
+                            cache.store(&full);
                         }
-                        if let Some(full) = more.doc {
-                            send(Fetched::SongMore(full));
-                        }
+                        send(Fetched::Song(Ok(full)));
                     }
                 });
             }
@@ -529,53 +539,38 @@ impl State {
             View::Artist if matches!(self.artist, Load::Idle) => {
                 self.artist = Load::Loading;
                 let cache = artist_writer("artist");
-                spawn_each(&self.tx, generation, move |send| {
-                    #[derive(serde::Serialize, serde::Deserialize)]
-                    struct Found {
-                        /// The name that the sources know.
-                        name: String,
-                        doc: Doc,
+                spawn(&self.tx, generation, move |send| {
+                    let hit = (!refresh).then(|| cache.load::<Doc>()).flatten();
+                    let cached = hit.is_some();
+                    if let Some(doc) = hit {
+                        send(Fetched::Artist(Ok(doc)));
                     }
-                    let (found, ok) = match cache.load::<Found>().filter(|_| !refresh) {
-                        Some(hit) if hit.complete => {
-                            return send(Fetched::Artist(Ok(Some(hit.value.doc))));
-                        }
-                        Some(hit) => {
-                            send(Fetched::Artist(Ok(Some(hit.value.doc.clone()))));
-                            (Some(hit.value), true)
-                        }
-                        None => {
-                            let first = net::first_artist(&track.artist);
-                            let mut name = track.artist.as_str();
-                            let mut r = net::artist(name);
-                            if matches!(r, Ok(None)) && first != name {
-                                name = first;
-                                r = net::artist(name);
-                            }
-                            let ok = r.is_ok();
-                            let found = r.as_ref().ok().cloned().flatten().map(|doc| Found {
-                                name: name.to_owned(),
-                                doc,
-                            });
-                            if let Some(found) = &found {
-                                cache.store(found, false);
-                            }
-                            send(Fetched::Artist(r));
-                            (found, ok)
-                        }
+                    let first = net::first_artist(&track.artist);
+                    let mut name = track.artist.as_str();
+                    let mut r = net::artist(name);
+                    if matches!(r, Ok(None)) && first != name {
+                        name = first;
+                        r = net::artist(name);
+                    }
+                    if cached && r.is_err() {
+                        return;
+                    }
+                    let ok = r.is_ok();
+                    let doc = r.as_ref().ok().cloned().flatten();
+                    if !cached {
+                        send(Fetched::Artist(r.map(Option::unwrap_or_default)));
+                    }
+                    let name = if doc.is_some() { name } else { first };
+                    let full = match net::artist_more(name, doc.clone()) {
+                        Ok(more) => more.or(doc),
+                        Err(_) if cached => None,
+                        Err(_) => doc,
                     };
-                    let name = found.as_ref().map_or_else(
-                        || net::first_artist(&track.artist).to_owned(),
-                        |f| f.name.clone(),
-                    );
-                    let doc = found.map(|f| f.doc);
-                    if let Ok(more) = net::artist_more(&name, doc.clone()) {
-                        if let Some(doc) = more.doc.clone().or(doc).filter(|_| ok) {
-                            cache.store(&Found { name, doc }, more.complete);
+                    if let Some(full) = full {
+                        if ok {
+                            cache.store(&full);
                         }
-                        if let Some(full) = more.doc {
-                            send(Fetched::ArtistMore(full));
-                        }
+                        send(Fetched::Artist(Ok(full)));
                     }
                 });
             }
@@ -602,9 +597,7 @@ impl State {
         match fetched {
             Fetched::Lyrics(r) => self.lyrics = done(r),
             Fetched::Song(r) => self.song = done(r),
-            Fetched::Artist(r) => self.artist = done(r.map(Option::unwrap_or_default)),
-            Fetched::SongMore(doc) => self.song = Load::Ready(doc),
-            Fetched::ArtistMore(doc) => self.artist = Load::Ready(doc),
+            Fetched::Artist(r) => self.artist = done(r),
             Fetched::Genius(view, r) => {
                 if let Err(e) = &r {
                     self.say(format!("Genius: {e}"));
@@ -676,8 +669,10 @@ fn find_player(client: &Client, id: &str) -> nowplaying::Result<Option<Player>> 
     Ok((same_app.len() == 1).then(|| same_app.remove(0)))
 }
 
-/// Loads the artwork of the track: from the player `id`, else from the
-/// web. Only the images that Lyvu downloads go in the cache.
+/// Loads the artwork of the track: from the player `id`, else from iTunes,
+/// else from Deezer. A source that has no artwork, or whose image fails,
+/// gives the turn to the next one. Only the images that Lyvu downloads go in
+/// the cache.
 ///
 /// This runs on a worker thread with its own client, because a call to the
 /// player can be slow, and the main thread keeps its client for commands.
@@ -685,78 +680,79 @@ fn load_art(
     id: &str,
     track: &Track,
     refresh: bool,
-    cache: impl Fn(String) -> cache::Writer,
-) -> Result<Option<images::Art>, String> {
+    cache: &cache::Writer,
+    send: &dyn Fn(Result<Option<images::Art>, String>),
+) {
     let decode = |data: &[u8]| images::decode(data, images::COVER);
-    let download = |key: String, url: &dyn Fn() -> Result<Option<String>, String>| {
-        let cache = cache(key);
-        if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
-            return Ok(Some(art));
-        }
-        let Some(url) = url()? else {
-            return Ok(None);
-        };
-        let data = net::download(&url)?;
-        let art = decode(&data)?;
-        cache.store_bytes(&data);
-        Ok(Some(art))
-    };
-    // When the player has no artwork, or it fails, try the web.
     let artwork = Client::new()
         .and_then(|c| find_player(&c, id))
         .and_then(|p| p.map_or(Ok(None), |p| p.artwork()))
         .ok()
         .flatten();
-    let from_player = match artwork {
-        Some(Artwork::Bytes { data, .. }) => decode(&data).ok(),
+    let mut player_url = None;
+    match artwork {
+        Some(Artwork::Bytes { data, .. }) => {
+            if let Ok(art) = decode(&data) {
+                return send(Ok(Some(art)));
+            }
+        }
         Some(Artwork::Url(url)) if url.starts_with("http://") || url.starts_with("https://") => {
-            download(url.clone(), &|| Ok(Some(url.clone())))
-                .ok()
-                .flatten()
+            player_url = Some(url);
         }
-        _ => None,
-    };
-    match from_player {
-        Some(art) => Ok(Some(art)),
-        None => {
-            let key = format!("{}\n{}", track.artist, track.title).to_lowercase();
-            download(key, &|| net::artwork_url(track))
-        }
+        _ => {}
     }
+    let sources: [&dyn Fn() -> _; 3] = [
+        &|| Ok(player_url.clone()),
+        &|| net::artwork_url(track),
+        &|| net::deezer_cover(track),
+    ];
+    load_image(cache, refresh, decode, &sources, send);
 }
 
-/// Loads a value from the cache, or else with `load`. A value that is found
-/// goes in the cache. After `R` (`refresh`), the cache is not read.
+/// Sends the cached value, if any, then asks the web with `load`. A value
+/// that is found goes in the cache and replaces the cached one. When `load`
+/// fails or finds nothing, the cached value stays. After `R` (`refresh`),
+/// the cache is not read.
 fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
     cache: &cache::Writer,
     refresh: bool,
+    send: &dyn Fn(Result<Option<T>, String>),
     load: impl FnOnce() -> Result<Option<T>, String>,
-) -> Result<Option<T>, String> {
-    if !refresh && let Some(hit) = cache.load() {
-        return Ok(Some(hit.value));
+) {
+    let hit = (!refresh).then(|| cache.load()).flatten();
+    let cached = hit.is_some();
+    if hit.is_some() {
+        send(Ok(hit));
     }
     let r = load();
-    if let Ok(Some(value)) = &r {
-        cache.store(value, true);
+    match &r {
+        Ok(Some(value)) => cache.store(value),
+        _ if cached => return,
+        _ => {}
     }
-    r
+    send(r);
 }
 
-/// Loads the photo of the artist: from the cache, else from Wikidata, else
-/// from Deezer. Wikidata comes first, but a source that has no photo, or
-/// whose image fails, gives the turn to the next one.
-fn load_photo(
-    artist: &str,
-    refresh: bool,
+/// Sends the cached image, if any, then the first image of `sources` that
+/// downloads and decodes, and puts it in the cache. When no source has one,
+/// the cached image stays.
+fn load_image(
     cache: &cache::Writer,
-) -> Result<Option<images::Art>, String> {
-    let decode = |data: &[u8]| images::decode(data, images::PHOTO);
-    if !refresh && let Some(art) = cache.load_bytes().and_then(|d| decode(&d).ok()) {
-        return Ok(Some(art));
+    refresh: bool,
+    decode: impl Fn(&[u8]) -> Result<images::Art, String>,
+    sources: &[&dyn Fn() -> Result<Option<String>, String>],
+    send: &dyn Fn(Result<Option<images::Art>, String>),
+) {
+    let hit = (!refresh)
+        .then(|| cache.load_bytes().and_then(|d| decode(&d).ok()))
+        .flatten();
+    let cached = hit.is_some();
+    if hit.is_some() {
+        send(Ok(hit));
     }
     let mut error = None;
-    for find in [net::wikidata_photo as fn(&str) -> _, net::deezer_photo] {
-        let found = find(artist).and_then(|url| {
+    for find in sources {
+        let found = find().and_then(|url| {
             let Some(url) = url else { return Ok(None) };
             let data = net::download(&url)?;
             decode(&data).map(|art| Some((data, art)))
@@ -764,26 +760,20 @@ fn load_photo(
         match found {
             Ok(Some((data, art))) => {
                 cache.store_bytes(&data);
-                return Ok(Some(art));
+                return send(Ok(Some(art)));
             }
             Ok(None) => {}
             Err(e) => error = Some(e),
         }
     }
-    error.map_or(Ok(None), Err)
+    if !cached {
+        send(error.map_or(Ok(None), Err));
+    }
 }
 
+/// Runs work on a worker thread. The work can send more than one result,
+/// such as a cached result and then a newer one.
 fn spawn(
-    tx: &Sender<(u64, Fetched)>,
-    generation: u64,
-    work: impl FnOnce() -> Fetched + Send + 'static,
-) {
-    spawn_each(tx, generation, move |send| send(work()));
-}
-
-/// Runs work that sends more than one result, such as a first result and
-/// then a fuller one.
-fn spawn_each(
     tx: &Sender<(u64, Fetched)>,
     generation: u64,
     work: impl FnOnce(&dyn Fn(Fetched)) + Send + 'static,

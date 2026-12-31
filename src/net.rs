@@ -491,24 +491,38 @@ fn find_artist(name: &str) -> Result<Option<Value>> {
 /// The largest image that Lyvu downloads, in bytes.
 const MAX_IMAGE: u64 = 10 << 20;
 
+/// The hits in `hits` whose title and first artist are those of the track.
+fn same_track<'a>(
+    track: &Track,
+    hits: &'a Value,
+    title: impl Fn(&Value) -> &Value,
+    artist: impl Fn(&Value) -> &Value,
+) -> Vec<&'a Value> {
+    let (want_title, want_artist) = (clean_title(&track.title), first_artist(&track.artist));
+    hits.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            same(&clean_title(&text(title(r))), &want_title)
+                && (want_artist.is_empty() || same(first_artist(&text(artist(r))), want_artist))
+        })
+        .collect()
+}
+
 /// Finds the cover of the track with the iTunes Search API. A hit counts
 /// only when its title and its first artist are those of the track, and a
 /// hit on the album of the track wins.
 pub fn artwork_url(track: &Track) -> Result<Option<String>> {
     let title = clean_title(&track.title);
-    let artist = first_artist(&track.artist);
-    let term = format!("{artist} {title}");
+    let term = format!("{} {title}", first_artist(&track.artist));
     let query = [("term", term.trim()), ("entity", "song"), ("limit", "10")];
     let found = get_json("https://itunes.apple.com/search", &query)?.unwrap_or_default();
-    let hits: Vec<&Value> = found["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            same(&clean_title(&text(&r["trackName"])), &title)
-                && (artist.is_empty() || same(first_artist(&text(&r["artistName"])), artist))
-        })
-        .collect();
+    let hits = same_track(
+        track,
+        &found["results"],
+        |r| &r["trackName"],
+        |r| &r["artistName"],
+    );
     let album = track.album.as_deref().map(clean_title).unwrap_or_default();
     let best = hits
         .iter()
@@ -518,6 +532,35 @@ pub fn artwork_url(track: &Track) -> Result<Option<String>> {
     Ok(best
         .and_then(|r| r["artworkUrl100"].as_str())
         .map(|url| url.replace("100x100", "300x300")))
+}
+
+/// Finds the cover of the track with a Deezer track search. A hit counts
+/// only when its title and its first artist are those of the track.
+pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
+    let artist = first_artist(&track.artist).replace('"', "");
+    let title = clean_title(&track.title).replace('"', "");
+    let q = format!("artist:\"{artist}\" track:\"{title}\"");
+    let query = [("q", q.as_str()), ("limit", "10")];
+    let found = get_json("https://api.deezer.com/search/track", &query)?;
+    Ok(found.and_then(|f| deezer_cover_pick(&f, track)))
+}
+
+/// The album cover of the first hit of the track. For an album without a
+/// cover, Deezer gives an address with an empty hash, such as
+/// `/images/cover//1000x1000-...`.
+fn deezer_cover_pick(found: &Value, track: &Track) -> Option<String> {
+    let hit = *same_track(
+        track,
+        &found["data"],
+        |r| &r["title"],
+        |r| &r["artist"]["name"],
+    )
+    .first()?;
+    ["cover_xl", "cover_big"]
+        .iter()
+        .filter_map(|k| hit["album"][*k].as_str())
+        .find(|url| !url.contains("/cover//"))
+        .map(str::to_owned)
 }
 
 /// Finds a photo of the artist in Wikidata (P18), as an address on
@@ -781,36 +824,10 @@ impl Extra {
     }
 }
 
-/// The result of a MusicBrainz lookup.
-pub struct More {
-    /// The document with the MusicBrainz details. It is `None` when
-    /// MusicBrainz adds nothing.
-    pub doc: Option<Doc>,
-    /// `false` when a lookup failed and the document can get more details.
-    pub complete: bool,
-}
-
-impl Default for More {
-    /// MusicBrainz answered, and adds nothing.
-    fn default() -> Self {
-        More {
-            doc: None,
-            complete: true,
-        }
-    }
-}
-
-/// Keeps the value of a lookup. A failed lookup does not drop what already
-/// loaded, but makes the result incomplete.
-fn keep<T>(r: Result<Option<T>>, complete: &mut bool) -> Option<T> {
-    r.unwrap_or_else(|_| {
-        *complete = false;
-        None
-    })
-}
-
-/// Adds the MusicBrainz details to a song document.
-pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
+/// Adds the MusicBrainz details to a song document. The result is `None`
+/// when MusicBrainz adds nothing. A failed lookup after the first one does
+/// not drop what already loaded.
+pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<Option<Doc>> {
     let mut doc = doc.unwrap_or_default();
     let has_story = has_heading(&doc, STORY);
 
@@ -852,7 +869,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
                 .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
         });
     let Some(rec) = rec else {
-        return Ok(More::default());
+        return Ok(None);
     };
 
     let id = text(&rec["id"]);
@@ -884,11 +901,11 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
         .flatten()
         .find(|r| r["type"] == "performance")
         .map(|r| text(&r["work"]["id"]));
-    let mut complete = true;
     let work = work
         .and_then(|w| {
-            let r = musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")]);
-            keep(r, &mut complete)
+            musicbrainz(&format!("work/{w}"), &[("inc", "artist-rels+url-rels")])
+                .ok()
+                .flatten()
         })
         .unwrap_or_default();
     let people = |kind: &str| {
@@ -914,16 +931,14 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
     }
     extra.field("Genre", genres(&full["genres"]));
     if !has_story {
-        extra.story =
-            wikidata_link(&work["relations"]).and_then(|q| keep(story_of(&q), &mut complete));
+        extra.story = wikidata_link(&work["relations"]).and_then(|q| story_of(&q).ok().flatten());
     }
 
-    let doc = fill(&mut doc, extra, STORY).then_some(doc);
-    Ok(More { doc, complete })
+    Ok(fill(&mut doc, extra, STORY).then_some(doc))
 }
 
-/// Adds the MusicBrainz details to an artist document.
-pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<More> {
+/// Adds the MusicBrainz details to an artist document, as `song_more` does.
+pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<Option<Doc>> {
     let mut doc = doc.unwrap_or_default();
     let person = doc
         .iter()
@@ -950,7 +965,7 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<More> {
             });
             match hit {
                 Some(hit) => text(&hit["id"]),
-                None => return Ok(More::default()),
+                None => return Ok(None),
             }
         }
     };
@@ -960,10 +975,9 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<More> {
     )?
     .unwrap_or_default();
     if a.is_null() {
-        return Ok(More::default());
+        return Ok(None);
     }
 
-    let mut complete = true;
     let person = person || a["type"] == "Person";
     let mut extra = Extra {
         source: format!("https://musicbrainz.org/artist/{id}"),
@@ -1010,12 +1024,10 @@ pub fn artist_more(name: &str, doc: Option<Doc>) -> Result<More> {
         })
         .collect();
     if !has_heading(&doc, BIOGRAPHY) {
-        extra.story =
-            wikidata_link(&a["relations"]).and_then(|q| keep(story_of(&q), &mut complete));
+        extra.story = wikidata_link(&a["relations"]).and_then(|q| story_of(&q).ok().flatten());
     }
 
-    let doc = fill(&mut doc, extra, BIOGRAPHY).then_some(doc);
-    Ok(More { doc, complete })
+    Ok(fill(&mut doc, extra, BIOGRAPHY).then_some(doc))
 }
 
 const STORY: &str = "The story";
@@ -1554,6 +1566,28 @@ mod tests {
         ];
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(serde_json::from_str::<Doc>(&json).unwrap(), doc);
+    }
+
+    #[test]
+    fn picks_a_deezer_cover_of_the_same_track() {
+        let found = serde_json::json!({"data": [
+            {"title": "Mrs. Robinson", "artist": {"name": "The Lemonheads"},
+             "album": {"cover_xl": "https://x/images/cover/a/1000x1000.jpg"}},
+            {"title": "Mrs. Robinson (Remastered)", "artist": {"name": "Simon & Garfunkel"},
+             "album": {"cover_xl": "https://x/images/cover//1000x1000.jpg",
+                       "cover_big": "https://x/images/cover/b/500x500.jpg"}},
+        ]});
+        let track = |artist: &str| Track {
+            title: "Mrs. Robinson".into(),
+            artist: artist.into(),
+            album: None,
+            duration: None,
+        };
+        assert_eq!(
+            deezer_cover_pick(&found, &track("Simon & Garfunkel")).as_deref(),
+            Some("https://x/images/cover/b/500x500.jpg")
+        );
+        assert_eq!(deezer_cover_pick(&found, &track("Paul Simon")), None);
     }
 
     #[test]

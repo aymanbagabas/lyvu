@@ -29,8 +29,10 @@ you playback controls, with the keyboard or the mouse.
   with credits, albums, dates, genres, and band members from
   [Wikidata](https://www.wikidata.org) and
   [MusicBrainz](https://musicbrainz.org).
-- **Album artwork and artist photos.** Terminals with the kitty graphics
-  protocol show the images. Other terminals show them with half blocks.
+- **Album artwork and artist photos.** The artwork comes from the player,
+  else from the iTunes Search API, else from Deezer. Terminals with the
+  kitty graphics protocol show the images. Other terminals show them with
+  half blocks.
 - **Playback controls:** play, pause, previous, next, seek, shuffle, and
   repeat.
 - **Full mouse support:** click a lyrics line to seek to it, drag the
@@ -39,7 +41,8 @@ you playback controls, with the keyboard or the mouse.
   [nowplaying](https://github.com/aymanbagabas/nowplaying).
 - **Any screen size:** on a short screen, the parts that matter least go
   first, down to a two-row mini view.
-- **A cache,** so a song that you played before loads with no requests.
+- **A cache,** so a song that you played before shows at once. Then Lyvu
+  asks the web again and shows the newer result. `R` skips the cache.
 
 ## Installation
 
@@ -150,7 +153,7 @@ Press `1`, `2`, or `3`, or click the view name in the status bar.
 | `r` | Repeat: off, the list, or the track |
 | `+` `-` | Show the lyrics 0.25 seconds sooner or later |
 | `p` | Follow the next player |
-| `R` | Load the view again, and update the cache |
+| `R` | Load the view again without the cache, and update the cache |
 | `h` | Show or hide the header and the bars |
 | `?` | Show the help |
 | `Ctrl+Z` | Suspend (not on Windows) |
