@@ -7,15 +7,7 @@ two-line header with the title in bold and the artist, and a status bar
 with the view and the scroll position. Lyvu adds a progress bar and
 playback buttons.
 
-```
- Queen - Bohemian Rhapsody
-
- Is this the real life?
- Is this just fantasy?
- ...
-──────────╼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
-<< || >> 1:07 / 5:55                               lyrics       Top
-```
+![Lyvu shows the lyrics, the song, and the artist of "Bohemian Rhapsody"](assets/demo.gif)
 
 - **Player detection and controls:** [nowplaying](https://github.com/aymanbagabas/nowplaying),
   which reads the native media API of each system: MediaRemote on macOS,
