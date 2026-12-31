@@ -1441,10 +1441,10 @@ fn same(a: &str, b: &str) -> bool {
 /// Whether `name` is the `title` with more words after a comma, as in "Say
 /// It Ain't So, Joe" for "Say It Ain't So". A live version, such as "Wish You
 /// Were Here (Live)", or a single with its B-side, such as "Africa / We Made
-/// It", does not count.
+/// It", does not count, also after the comma.
 fn longer_title(name: &str, title: &str) -> bool {
     name.match_indices(", ")
-        .any(|(i, _)| same(&name[..i], title))
+        .any(|(i, _)| same(&name[..i], title) && !name[i..].contains(['(', '/']))
 }
 
 /// Removes quotes, which would end a phrase in a search.
@@ -1538,6 +1538,14 @@ mod tests {
         ));
         assert!(!longer_title("Africa / We Made It", "Africa"));
         assert!(!longer_title("Say It Ain't Sorry, Joe", "Say It Ain't So"));
+        assert!(!longer_title(
+            "Say It Ain't So, Joe (Live)",
+            "Say It Ain't So"
+        ));
+        assert!(!longer_title(
+            "Say It Ain't So, Joe / Other Song",
+            "Say It Ain't So"
+        ));
     }
 
     #[test]
