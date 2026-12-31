@@ -84,6 +84,17 @@ pub fn track_key(track: &Track) -> String {
     format!("{}\n{}", track.artist.trim(), track.title.trim()).to_lowercase()
 }
 
+/// The key of the artwork: the artist and the album, so that the tracks of
+/// an album share one image. Without an album, it is the key of the track.
+pub fn art_key(track: &Track) -> String {
+    match track.album.as_deref().map(str::trim) {
+        Some(album) if !album.is_empty() => {
+            format!("{}\n{album}", track.artist.trim()).to_lowercase()
+        }
+        _ => track_key(track),
+    }
+}
+
 fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<T> {
     let path = path(kind, key, "json")?;
     let entry: Entry<T> = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
@@ -192,6 +203,25 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tracks_of_an_album_share_the_art_key() {
+        let track = |title: &str, album: Option<&str>| Track {
+            title: title.into(),
+            artist: "Supertramp".into(),
+            album: album.map(Into::into),
+            duration: None,
+        };
+        let album = Some("Crime of the Century");
+        assert_eq!(
+            art_key(&track("School", album)),
+            art_key(&track("Bloody Well Right", album))
+        );
+        assert_eq!(
+            art_key(&track("School", Some(" "))),
+            track_key(&track("School", None))
+        );
+    }
 
     #[test]
     fn prunes_only_unused_entries() {

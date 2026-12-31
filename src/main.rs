@@ -438,7 +438,9 @@ impl State {
         if std::mem::take(&mut self.art_wanted)
             && let Some(id) = self.active.clone()
         {
-            let (track, cache) = (track.clone(), writer("art"));
+            let cache =
+                cache::Writer::new("art", cache::art_key(&track), generation, self.live.clone());
+            let track = track.clone();
             spawn(&self.tx, generation, move |send| {
                 load_art(&id, &track, refresh, &cache, &|r| send(Fetched::Art(r)))
             });

@@ -106,7 +106,9 @@ Lyvu sends playback commands to real players.
 
 - The key of a track is the artist and the title that the player gives, in
   lowercase (`cache::track_key`). The album and the length are not in the
-  key. The artist entries and the photo use the artist alone.
+  key. The artist entries and the photo use the artist alone. The artwork
+  uses the artist and the album, so the tracks of an album share one image
+  (`cache::art_key`). Without an album, it uses the key of the track.
 - The cache is a source. A load sends the cached value at once, then asks
   the web. A value that the web finds goes in the cache and replaces the
   value that shows. When the web fails or finds nothing, the cached value
