@@ -87,11 +87,6 @@ Lyvu sends playback commands to real players.
   album with the title of the song is never the song. It puts the item with
   an English Wikipedia article first, and takes missing facts from the other
   items.
-- A player can give a short title, such as "Say It Ain't So" for "Say It
-  Ain't So, Joe". When no hit has the same title, `net::song` and
-  `net::genius_song` accept a hit whose title is the player title, then a
-  comma and more words (`net::longer_title`). A live version "(Live)" or a
-  single with a B-side "A / B" never counts.
 - "Part of" (P361) is the album only when its target is an album type.
   Publication date is P577, lyrics by is P676, composer is P86, producer is
   P162, and band members are P527 with start (P580) and end (P582) times.
