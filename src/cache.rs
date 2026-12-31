@@ -1,8 +1,9 @@
 //! A disk cache for lyrics, song, and artist details, and images.
 //!
 //! Each entry is a JSON file in the user cache directory. An image entry
-//! is the image file as it was downloaded. Only results that
-//! were found go in the cache. An entry does not expire: `R` loads it again.
+//! is the image file as it was downloaded. Only results that were found go
+//! in the cache. A load shows the entry first, then asks the web again and
+//! replaces it. `R` skips the entry.
 //! An entry that is not read for [`UNUSED`] is removed when Lyvu starts, so
 //! the cache does not grow without limit.
 
@@ -28,15 +29,7 @@ const UNUSED: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 struct Entry<T> {
     /// The full key, to detect two keys with the same hash.
     key: String,
-    /// `false` when a source failed, and the entry can get more details.
-    complete: bool,
     value: T,
-}
-
-/// A cached value, and whether it has all the details.
-pub struct Cached<T> {
-    pub value: T,
-    pub complete: bool,
 }
 
 /// Writes the entries of one load. A load that the user replaced, with `R`
@@ -59,13 +52,13 @@ impl Writer {
         }
     }
 
-    pub fn load<T: DeserializeOwned>(&self) -> Option<Cached<T>> {
+    pub fn load<T: DeserializeOwned>(&self) -> Option<T> {
         load(self.kind, &self.key)
     }
 
-    pub fn store<T: Serialize>(&self, value: &T, complete: bool) {
+    pub fn store<T: Serialize>(&self, value: &T) {
         if self.current.load(Ordering::Relaxed) == self.generation {
-            store(self.kind, &self.key, value, complete);
+            store(self.kind, &self.key, value);
         }
     }
 
@@ -86,38 +79,40 @@ impl Writer {
     }
 }
 
-/// The key of a track: its artist, title, album, and length in seconds.
+/// The key of a track: the artist and the title that the player gives.
 pub fn track_key(track: &Track) -> String {
-    format!(
-        "{}\n{}\n{}\n{}",
-        track.artist.to_lowercase(),
-        track.title.to_lowercase(),
-        track.album.as_deref().unwrap_or_default().to_lowercase(),
-        track.duration.map_or(0, |d| d.as_secs()),
-    )
+    format!("{}\n{}", track.artist.trim(), track.title.trim()).to_lowercase()
 }
 
-fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<Cached<T>> {
+/// The key of the artwork: the artist and the album, so that the tracks of
+/// an album share one image. Without an album, it is the key of the track.
+/// The empty line keeps an album key apart from the key of a track.
+pub fn art_key(track: &Track) -> String {
+    match track.album.as_deref().map(str::trim) {
+        Some(album) if !album.is_empty() => {
+            format!("{}\n\n{album}", track.artist.trim()).to_lowercase()
+        }
+        _ => track_key(track),
+    }
+}
+
+fn load<T: DeserializeOwned>(kind: &str, key: &str) -> Option<T> {
     let path = path(kind, key, "json")?;
     let entry: Entry<T> = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
     if entry.key != key {
         return None;
     }
     touch(&path);
-    Some(Cached {
-        value: entry.value,
-        complete: entry.complete,
-    })
+    Some(entry.value)
 }
 
 /// Writes an entry. A cache that cannot be written is not an error.
-fn store<T: Serialize>(kind: &str, key: &str, value: &T, complete: bool) {
+fn store<T: Serialize>(kind: &str, key: &str, value: &T) {
     let Some(path) = path(kind, key, "json") else {
         return;
     };
     let entry = Entry {
         key: key.to_owned(),
-        complete,
         value,
     };
     if let Ok(json) = serde_json::to_vec(&entry) {
@@ -209,6 +204,29 @@ fn fnv1a(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tracks_of_an_album_share_the_art_key() {
+        let track = |title: &str, album: Option<&str>| Track {
+            title: title.into(),
+            artist: "Supertramp".into(),
+            album: album.map(Into::into),
+            duration: None,
+        };
+        let album = Some("Crime of the Century");
+        assert_eq!(
+            art_key(&track("School", album)),
+            art_key(&track("Bloody Well Right", album))
+        );
+        assert_eq!(
+            art_key(&track("School", Some(" "))),
+            track_key(&track("School", None))
+        );
+        assert_ne!(
+            art_key(&track("School", Some("Dreamer"))),
+            art_key(&track("Dreamer", None))
+        );
+    }
 
     #[test]
     fn prunes_only_unused_entries() {
