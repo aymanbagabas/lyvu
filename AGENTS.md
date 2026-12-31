@@ -13,7 +13,7 @@ old [Lyvi](https://github.com/ok100/lyvi/tree/legacy).
 | `src/main.rs` | Arguments, the app state, the event loop, keys, mouse actions, and player commands. |
 | `src/ui.rs` | Drawing: the header, the text views, the progress bar, the status bar, and the help screen. |
 | `src/lrc.rs` | Lyrics parsing: plain text, LRC with optional word times, and the Lyricsfile YAML of LRCLIB. |
-| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, MusicBrainz, and Genius, album artwork from iTunes Search, and artist photos from Wikidata and Deezer. |
+| `src/net.rs` | Web lookups: lyrics from LRCLIB, song and artist details from Wikidata, Wikipedia, MusicBrainz, and Genius, album artwork from iTunes Search and Deezer, and artist photos from Wikidata and Deezer. |
 | `src/cache.rs` | The disk cache of lyrics, song documents, and artist documents, as JSON files, and of downloaded images, as image files. |
 | `src/images.rs` | The album artwork and the artist photo in cells: decoding, half blocks, kitty Unicode placeholders and placements, and the kitty graphics query. |
 

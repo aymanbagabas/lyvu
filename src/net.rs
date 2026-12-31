@@ -491,24 +491,38 @@ fn find_artist(name: &str) -> Result<Option<Value>> {
 /// The largest image that Lyvu downloads, in bytes.
 const MAX_IMAGE: u64 = 10 << 20;
 
+/// The hits in `hits` whose title and first artist are those of the track.
+fn same_track<'a>(
+    track: &Track,
+    hits: &'a Value,
+    title: impl Fn(&Value) -> &Value,
+    artist: impl Fn(&Value) -> &Value,
+) -> Vec<&'a Value> {
+    let (want_title, want_artist) = (clean_title(&track.title), first_artist(&track.artist));
+    hits.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            same(&clean_title(&text(title(r))), &want_title)
+                && (want_artist.is_empty() || same(first_artist(&text(artist(r))), want_artist))
+        })
+        .collect()
+}
+
 /// Finds the cover of the track with the iTunes Search API. A hit counts
 /// only when its title and its first artist are those of the track, and a
 /// hit on the album of the track wins.
 pub fn artwork_url(track: &Track) -> Result<Option<String>> {
     let title = clean_title(&track.title);
-    let artist = first_artist(&track.artist);
-    let term = format!("{artist} {title}");
+    let term = format!("{} {title}", first_artist(&track.artist));
     let query = [("term", term.trim()), ("entity", "song"), ("limit", "10")];
     let found = get_json("https://itunes.apple.com/search", &query)?.unwrap_or_default();
-    let hits: Vec<&Value> = found["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            same(&clean_title(&text(&r["trackName"])), &title)
-                && (artist.is_empty() || same(first_artist(&text(&r["artistName"])), artist))
-        })
-        .collect();
+    let hits = same_track(
+        track,
+        &found["results"],
+        |r| &r["trackName"],
+        |r| &r["artistName"],
+    );
     let album = track.album.as_deref().map(clean_title).unwrap_or_default();
     let best = hits
         .iter()
@@ -518,6 +532,36 @@ pub fn artwork_url(track: &Track) -> Result<Option<String>> {
     Ok(best
         .and_then(|r| r["artworkUrl100"].as_str())
         .map(|url| url.replace("100x100", "300x300")))
+}
+
+/// Finds the cover of the track with a Deezer track search. A hit counts
+/// only when its title and its first artist are those of the track.
+pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
+    let artist = first_artist(&track.artist).replace('"', "");
+    let title = clean_title(&track.title).replace('"', "");
+    let q = format!("artist:\"{artist}\" track:\"{title}\"");
+    let query = [("q", q.as_str()), ("limit", "10")];
+    let found = get_json("https://api.deezer.com/search/track", &query)?;
+    Ok(found.and_then(|f| deezer_cover_pick(&f, track)))
+}
+
+/// The first album cover of the hits of the track. For an album without a
+/// cover, Deezer gives an address with an empty hash, such as
+/// `/images/cover//1000x1000-...`.
+fn deezer_cover_pick(found: &Value, track: &Track) -> Option<String> {
+    let hits = same_track(
+        track,
+        &found["data"],
+        |r| &r["title"],
+        |r| &r["artist"]["name"],
+    );
+    hits.into_iter().find_map(|hit| {
+        ["cover_xl", "cover_big"]
+            .iter()
+            .filter_map(|k| hit["album"][*k].as_str())
+            .find(|url| !url.contains("/cover//"))
+            .map(str::to_owned)
+    })
 }
 
 /// Finds a photo of the artist in Wikidata (P18), as an address on
@@ -1554,6 +1598,30 @@ mod tests {
         ];
         let json = serde_json::to_string(&doc).unwrap();
         assert_eq!(serde_json::from_str::<Doc>(&json).unwrap(), doc);
+    }
+
+    #[test]
+    fn picks_a_deezer_cover_of_the_same_track() {
+        let found = serde_json::json!({"data": [
+            {"title": "Mrs. Robinson", "artist": {"name": "The Lemonheads"},
+             "album": {"cover_xl": "https://x/images/cover/a/1000x1000.jpg"}},
+            {"title": "Mrs. Robinson", "artist": {"name": "Simon & Garfunkel"},
+             "album": {"cover_xl": "https://x/images/cover//1000x1000.jpg"}},
+            {"title": "Mrs. Robinson (Remastered)", "artist": {"name": "Simon & Garfunkel"},
+             "album": {"cover_xl": "https://x/images/cover//1000x1000.jpg",
+                       "cover_big": "https://x/images/cover/b/500x500.jpg"}},
+        ]});
+        let track = |artist: &str| Track {
+            title: "Mrs. Robinson".into(),
+            artist: artist.into(),
+            album: None,
+            duration: None,
+        };
+        assert_eq!(
+            deezer_cover_pick(&found, &track("Simon & Garfunkel")).as_deref(),
+            Some("https://x/images/cover/b/500x500.jpg")
+        );
+        assert_eq!(deezer_cover_pick(&found, &track("Paul Simon")), None);
     }
 
     #[test]
