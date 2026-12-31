@@ -247,8 +247,10 @@ fn lrclib_lyrics(rec: &Value) -> Option<Lyrics> {
 
 // -- Song -------------------------------------------------------------------
 
-/// Instance types of an item that is a song and not a release of it.
-const SONG_TYPES: [&str; 2] = ["Q7366", "Q134556"];
+/// Instance types of an item that is a song and not a release of it: a
+/// song, a single, and a musical work. An album with the title of the song
+/// is not the song.
+const SONG_TYPES: [&str; 3] = ["Q7366", "Q134556", "Q105543609"];
 /// Instance types of an album. A song is "part of" (P361) its album, but
 /// "part of" can also point to a medley or a series.
 const ALBUM_TYPES: [&str; 5] = ["Q482994", "Q208569", "Q209939", "Q222910", "Q169930"];
@@ -261,28 +263,37 @@ pub fn song(track: &Track) -> Result<Doc> {
     };
     let filter = match &artist {
         Some(a) => format!("haswbstatement:P175={}", text(&a["id"])),
-        None => "haswbstatement:P31=Q7366|P31=Q134556".into(),
+        None => format!(
+            "haswbstatement:{}",
+            SONG_TYPES.map(|t| format!("P31={t}")).join("|")
+        ),
     };
     let hits = search(&format!("{filter} \"{}\"", unquote(&title)), 10)?;
     let found = entities(&hits, "labels|aliases|descriptions|claims|sitelinks")?;
     let artist_lower = track.artist.to_lowercase();
-    let mut items: Vec<&Value> = hits
+    let songs: Vec<&Value> = hits
         .iter()
         .filter_map(|id| found.get(id))
-        .filter(|e| named(e, &title))
+        .filter(|e| {
+            ids(e, "P31")
+                .iter()
+                .any(|t| SONG_TYPES.contains(&t.as_str()))
+        })
         .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower))
         .collect();
-    // Wikidata keeps the song, its singles, and some releases as separate
-    // items. The song with a Wikipedia article comes first. The others fill
-    // the facts that it does not have.
-    items.sort_by_key(|e| {
-        (
-            enwiki(e).is_none(),
-            !ids(e, "P31")
-                .iter()
-                .any(|t| SONG_TYPES.contains(&t.as_str())),
-        )
-    });
+    // A player can give a short title, such as "Say It Ain't So" for "Say It
+    // Ain't So, Joe". The longer title counts only when no title is the same.
+    let mut items: Vec<&Value> = songs.iter().copied().filter(|e| named(e, &title)).collect();
+    if items.is_empty() {
+        items = songs
+            .into_iter()
+            .filter(|e| longer_title(&label(e), &title))
+            .collect();
+    }
+    // Wikidata keeps the song and its singles as separate items. The song
+    // with a Wikipedia article comes first. The others fill the facts that it
+    // does not have.
+    items.sort_by_key(|e| enwiki(e).is_none());
     let Some(main) = items.first() else {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
@@ -1309,11 +1320,14 @@ pub fn genius_song(token: &str, track: &Track) -> Result<Option<Genius>> {
     let title = clean_title(&track.title);
     let artist = first_artist(&track.artist);
     let found = genius(token, "search", &[("q", &format!("{artist} {title}"))])?;
-    let Some(id) = genius_hits(&found)
-        .find(|r| {
-            same(&clean_title(&text(&r["title"])), &title)
-                && (artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist))
-        })
+    let hits: Vec<&Value> = genius_hits(&found)
+        .filter(|r| artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist))
+        .collect();
+    let name = |r: &&&Value| clean_title(&text(&r["title"]));
+    let Some(id) = hits
+        .iter()
+        .find(|r| same(&name(r), &title))
+        .or_else(|| hits.iter().find(|r| longer_title(&name(r), &title)))
         .and_then(|r| r["id"].as_u64())
     else {
         return Ok(None);
@@ -1424,6 +1438,15 @@ fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Whether `name` is the `title` with more words after a comma, as in "Say
+/// It Ain't So, Joe" for "Say It Ain't So". A live version, such as "Wish You
+/// Were Here (Live)", or a single with its B-side, such as "Africa / We Made
+/// It", does not count.
+fn longer_title(name: &str, title: &str) -> bool {
+    name.match_indices(", ")
+        .any(|(i, _)| same(&name[..i], title))
+}
+
 /// Removes quotes, which would end a phrase in a search.
 fn unquote(s: &str) -> String {
     s.replace('"', " ")
@@ -1502,6 +1525,19 @@ mod tests {
         assert_eq!(clean_title("Hey - You"), "Hey - You");
         assert_eq!(clean_title("Help! (Live)"), "Help! (Live)");
         assert_eq!(clean_title("Bohemian Rhapsody.m4a"), "Bohemian Rhapsody");
+    }
+
+    #[test]
+    fn a_longer_title_adds_words_after_a_comma() {
+        assert!(longer_title("Say it Ain’t So, Joe", "Say It Ain't So"));
+        assert!(!longer_title("Say It Ain't So", "Say It Ain't So"));
+        assert!(!longer_title("Hello Goodbye", "Hello"));
+        assert!(!longer_title(
+            "Wish You Were Here (Live)",
+            "Wish You Were Here"
+        ));
+        assert!(!longer_title("Africa / We Made It", "Africa"));
+        assert!(!longer_title("Say It Ain't Sorry, Joe", "Say It Ain't So"));
     }
 
     #[test]
