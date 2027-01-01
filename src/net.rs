@@ -866,11 +866,15 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
             .find(|rel| same(&clean_title(&text(&rel["title"])), album))
             .cloned()
     };
-    // The note tells a live recording or a mix from the studio one. A comma
-    // and not brackets, so that `clean_title` keeps the note.
-    let recordings = best_title(recordings.iter().filter(fits), |r| {
-        let note = text(&r["disambiguation"]);
-        title_score(&format!("{}, {note}", text(&r["title"])), &title)
+    // The note tells a live recording or a mix from the studio one.
+    let studio = |r: &&Value| {
+        let note = text(&r["disambiguation"]).to_lowercase();
+        !note
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| VERSIONS.contains(&w))
+    };
+    let recordings = best_title(recordings.iter().filter(fits).filter(studio), |r| {
+        title_score(&text(&r["title"]), &title)
     });
     // Prefer the recording on the album that plays. Else prefer the
     // earliest one, which is usually the original and not a compilation.
@@ -1488,7 +1492,7 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     let subtitle = hit.starts_with('(');
     let (hit, player) = (parts(&hit), parts(&player).concat());
     let words = hit.concat();
-    if words == player {
+    if words.concat() == player.concat() {
         return Some(0);
     }
     if player.len() < 2 && !subtitle {
@@ -1616,6 +1620,7 @@ mod tests {
         let score = title_score;
         assert_eq!(score("Hey Jude - Remastered 2015", "Hey Jude"), Some(0));
         assert_eq!(score("Bamboléo", "Bamboleo"), Some(0));
+        assert_eq!(score("Déjà-Vu", "Deja Vu"), Some(0));
         assert_eq!(score("Rock and Roll", "Rock & Roll"), Some(0));
         assert_eq!(score("Say It Ain't So, Joe", "Say It Ain't So"), Some(1));
         assert_eq!(
