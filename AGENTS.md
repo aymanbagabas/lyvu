@@ -87,8 +87,8 @@ Lyvu sends playback commands to real players.
   and the score is the number of the other words. A one-word title must be
   the same, unless the hit starts with a part in brackets. A version word
   such as `live` or `mix` in another part rejects the hit. Each source takes
-  the hits with the lowest score. Wikidata accepts a score above 0 only for a
-  song item. MusicBrainz adds the disambiguation note after a comma.
+  the hits with the lowest score. Wikidata takes only song items. MusicBrainz
+  rejects a recording with a version word in its disambiguation note.
 - Wikidata keeps most names in the `mul` language, not in `en`. Ask for
   `en|mul`, and use `mul` when `en` is missing.
 - A song often has several items: the song, its singles, and releases.

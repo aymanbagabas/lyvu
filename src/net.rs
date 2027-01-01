@@ -248,9 +248,9 @@ fn lrclib_lyrics(rec: &Value) -> Option<Lyrics> {
 // -- Song -------------------------------------------------------------------
 
 /// Instance types of an item that is a song and not a release of it: a
-/// song, a single, and a musical work. An album with the title of the song
-/// is not the song.
-const SONG_TYPES: [&str; 3] = ["Q7366", "Q134556", "Q105543609"];
+/// song, a single, a musical work, an audio track, and an audio recording.
+/// An album with the title of the song is not the song.
+const SONG_TYPES: [&str; 5] = ["Q7366", "Q134556", "Q105543609", "Q7302866", "Q3302947"];
 /// Instance types of an album. A song is "part of" (P361) its album, but
 /// "part of" can also point to a medley or a series.
 const ALBUM_TYPES: [&str; 5] = ["Q482994", "Q208569", "Q209939", "Q222910", "Q169930"];
@@ -1486,7 +1486,7 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
             .replace('&', " and ")
             .split(|c: char| "()[],:;/\"“”".contains(c))
             .map(|p| {
-                p.split_whitespace()
+                p.split(|c: char| c.is_whitespace() || c == '-')
                     .map(|w| {
                         w.chars()
                             .filter(|c| c.is_alphanumeric())
@@ -1506,6 +1506,10 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     let subtitle = hit.starts_with('(');
     let (hit, player) = (parts(&hit), parts(&player).concat());
     let words = hit.concat();
+    // A title of emoji only has no words.
+    if player.is_empty() {
+        return None;
+    }
     if words.concat() == player.concat() {
         return Some(0);
     }
@@ -1674,6 +1678,9 @@ mod tests {
         assert_eq!(score("Sweet Child O' Mine", "Sweet Child"), None);
         assert_eq!(score("Hotel California (Live)", "Hotel California"), None);
         assert_eq!(score("Free Bird, Live at Fox", "Free Bird"), None);
+        assert_eq!(score("Free Bird (Live-Acoustic)", "Free Bird"), None);
+        assert_eq!(score("Brown-Eyed Girl, Pt. 1", "Brown Eyed Girl"), Some(2));
+        assert_eq!(score("🪐", "❤️"), None);
     }
 
     #[test]
