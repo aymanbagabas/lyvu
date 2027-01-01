@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use icu_casemap::CaseMapper;
 use icu_normalizer::properties::CanonicalCombiningClassMap;
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use icu_segmenter::WordSegmenter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1539,7 +1541,7 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     let cjk = player
         .concat()
         .chars()
-        .all(|c| ('\u{3040}'..='\u{9fff}').contains(&c));
+        .all(|c| matches!(c, '\u{3040}'..='\u{9fff}' | '\u{20000}'..='\u{3ffff}'));
     if player.len() < 2 && !subtitle && !cjk {
         return None;
     }
@@ -1552,15 +1554,19 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
 
 /// The letters and digits of the text without accents and case, for a
 /// compare: `Größe` is `grosse`. Only accent marks (combining classes 200 and
-/// up) go. Marks that make another word, such as kana voiced marks and Thai
-/// tone marks, stay.
+/// up) go. Other marks make another word, such as kana voiced marks and Thai
+/// tone marks, so they stay.
 fn fold(s: &str) -> String {
-    let marks = CanonicalCombiningClassMap::new();
+    let classes = CanonicalCombiningClassMap::new();
+    let kinds = CodePointMapData::<GeneralCategory>::new();
+    let mark = |c: char| {
+        GeneralCategoryGroup::Mark.contains(kinds.get(c)) && classes.get32_u8(c.into()) < 200
+    };
     let text = DecomposingNormalizerBorrowed::new_nfkd().normalize(s);
     CaseMapper::new()
         .fold_string(&text)
         .chars()
-        .filter(|&c| c.is_alphanumeric() || (1..200).contains(&marks.get32_u8(c.into())))
+        .filter(|&c| c.is_alphanumeric() || mark(c))
         .collect()
 }
 
@@ -1740,6 +1746,8 @@ mod tests {
         assert_eq!(score("Strassenjunge", "Straßenjunge"), Some(0));
         assert!(same("Édith Piaf", "Edith PIAF"));
         assert!(!same("かがみ", "かかみ"));
+        assert!(!same("เก็บ", "เกบ"));
+        assert_eq!(score("𠮷 (Yoshi)", "𠮷"), Some(1));
     }
 
     #[test]
