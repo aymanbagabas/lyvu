@@ -92,8 +92,10 @@ Lyvu sends playback commands to real players.
 - Wikidata keeps most names in the `mul` language, not in `en`. Ask for
   `en|mul`, and use `mul` when `en` is missing.
 - A song often has several items: the song, its singles, and releases.
-  `net::song` puts the item with an English Wikipedia article first, and
-  takes missing facts from the other items.
+  `net::song` keeps only the items of a song type (`SONG_TYPES`), so an
+  album with the title of the song is never the song. It puts the item with
+  an English Wikipedia article first, and takes missing facts from the other
+  items.
 - "Part of" (P361) is the album only when its target is an album type.
   Publication date is P577, lyrics by is P676, composer is P86, producer is
   P162, and band members are P527 with start (P580) and end (P582) times.
