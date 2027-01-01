@@ -1541,7 +1541,7 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     let cjk = player
         .concat()
         .chars()
-        .all(|c| matches!(c, '\u{3040}'..='\u{9fff}' | '\u{20000}'..='\u{3ffff}'));
+        .all(|c| matches!(c, '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{9fff}' | '\u{20000}'..='\u{3ffff}'));
     if player.len() < 2 && !subtitle && !cjk {
         return None;
     }
@@ -1563,11 +1563,17 @@ fn fold(s: &str) -> String {
         GeneralCategoryGroup::Mark.contains(kinds.get(c)) && classes.get32_u8(c.into()) < 200
     };
     let text = DecomposingNormalizerBorrowed::new_nfkd().normalize(s);
-    CaseMapper::new()
+    let key: String = CaseMapper::new()
         .fold_string(&text)
         .chars()
         .filter(|&c| c.is_alphanumeric() || mark(c))
-        .collect()
+        .collect();
+    // Marks alone, such as the variation selector of an emoji, are no text.
+    if key.chars().any(char::is_alphanumeric) {
+        key
+    } else {
+        String::new()
+    }
 }
 
 /// The words of the text. Thai, Lao, Khmer, and Burmese have no spaces, so a
@@ -1748,6 +1754,8 @@ mod tests {
         assert!(!same("かがみ", "かかみ"));
         assert!(!same("เก็บ", "เกบ"));
         assert_eq!(score("𠮷 (Yoshi)", "𠮷"), Some(1));
+        assert_eq!(score("〇 (Maru)", "〇"), Some(1));
+        assert!(!same("☀️", "❤️"));
     }
 
     #[test]
