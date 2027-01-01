@@ -247,11 +247,30 @@ fn lrclib_lyrics(rec: &Value) -> Option<Lyrics> {
 
 // -- Song -------------------------------------------------------------------
 
-/// Instance types of an item that is a song and not a release of it.
-const SONG_TYPES: [&str; 2] = ["Q7366", "Q134556"];
+/// Instance types of an item that is a song and not a release of it: a
+/// song, a single, and a musical work. An album with the title of the song
+/// is not the song.
+const SONG_TYPES: [&str; 3] = ["Q7366", "Q134556", "Q105543609"];
 /// Instance types of an album. A song is "part of" (P361) its album, but
 /// "part of" can also point to a medley or a series.
 const ALBUM_TYPES: [&str; 5] = ["Q482994", "Q208569", "Q209939", "Q222910", "Q169930"];
+
+/// Keeps the song items and not an album with the title of the song.
+/// Wikidata keeps the song and its singles as separate items. The song with
+/// a Wikipedia article comes first. The others fill the facts that it does
+/// not have.
+fn songs<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
+    let mut items: Vec<&Value> = items
+        .into_iter()
+        .filter(|e| {
+            ids(e, "P31")
+                .iter()
+                .any(|t| SONG_TYPES.contains(&t.as_str()))
+        })
+        .collect();
+    items.sort_by_key(|e| enwiki(e).is_none());
+    items
+}
 
 pub fn song(track: &Track) -> Result<Doc> {
     let title = clean_title(&track.title);
@@ -261,28 +280,20 @@ pub fn song(track: &Track) -> Result<Doc> {
     };
     let filter = match &artist {
         Some(a) => format!("haswbstatement:P175={}", text(&a["id"])),
-        None => "haswbstatement:P31=Q7366|P31=Q134556".into(),
+        None => format!(
+            "haswbstatement:{}",
+            SONG_TYPES.map(|t| format!("P31={t}")).join("|")
+        ),
     };
     let hits = search(&format!("{filter} \"{}\"", unquote(&title)), 10)?;
     let found = entities(&hits, "labels|aliases|descriptions|claims|sitelinks")?;
     let artist_lower = track.artist.to_lowercase();
-    let mut items: Vec<&Value> = hits
-        .iter()
-        .filter_map(|id| found.get(id))
-        .filter(|e| named(e, &title))
-        .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower))
-        .collect();
-    // Wikidata keeps the song, its singles, and some releases as separate
-    // items. The song with a Wikipedia article comes first. The others fill
-    // the facts that it does not have.
-    items.sort_by_key(|e| {
-        (
-            enwiki(e).is_none(),
-            !ids(e, "P31")
-                .iter()
-                .any(|t| SONG_TYPES.contains(&t.as_str())),
-        )
-    });
+    let items = songs(
+        hits.iter()
+            .filter_map(|id| found.get(id))
+            .filter(|e| named(e, &title))
+            .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower)),
+    );
     let Some(main) = items.first() else {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
@@ -1493,6 +1504,31 @@ pub fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_songs_and_not_albums() {
+        let item = |id: &str, kind: &str, wiki: bool| {
+            let mut e = serde_json::json!({"id": id, "claims": {"P31": [{"mainsnak": {"datavalue": {"value": {"id": kind}}}}]}});
+            if wiki {
+                e["sitelinks"]["enwiki"]["title"] = id.into();
+            }
+            e
+        };
+        let ids = |v: Vec<&Value>| v.iter().map(|e| text(&e["id"])).collect::<Vec<_>>();
+        // An album with the same title and an article does not win over the song.
+        let album = item("album", "Q482994", true);
+        let (song, single, work) = (
+            item("song", SONG_TYPES[0], false),
+            item("single", SONG_TYPES[1], true),
+            item("work", SONG_TYPES[2], false),
+        );
+        assert_eq!(ids(songs([&album, &song])), ["song"]);
+        assert_eq!(
+            ids(songs([&album, &song, &single, &work])),
+            ["single", "song", "work"]
+        );
+        assert!(songs([&album]).is_empty());
+    }
 
     #[test]
     fn cleans_version_notes_from_titles() {
