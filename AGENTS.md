@@ -90,10 +90,11 @@ Lyvu sends playback commands to real players.
   the hits with the lowest score. Wikidata takes only song items. MusicBrainz
   rejects a recording with a version word in its disambiguation note.
 - `net::fold` and `net::words` use ICU4X. `fold` removes accents (NFKD and
-  the combining marks) and does full case folding, so `ß` is `ss`.
+  the accent marks) and does full case folding, so `ß` is `ss`.
   `clean_title` applies NFKC, so full-width brackets divide parts. `words`
-  uses the ICU word segmenter, which divides Chinese, Japanese, and Thai
-  titles into words. Its dictionaries add about 2.4 MB to the binary.
+  uses the LSTM word segmenter, which divides Thai, Lao, Khmer, and Burmese
+  titles into words. A run of Chinese or Japanese stays one word: the
+  dictionaries for them add about 2.4 MB to the binary.
 - iTunes and Deezer (`net::same_track`) also use the length. Of equal
   titles, a hit within 10 s of the player length wins, and then a hit on the
   player album. A title with other words and a far length is rejected, such

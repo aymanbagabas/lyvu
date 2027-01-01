@@ -1534,7 +1534,13 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     if words.concat() == player.concat() {
         return Some(0);
     }
-    if player.len() < 2 && !subtitle {
+    // A run of Chinese or Japanese is one word (see [`words`]), but it is a
+    // full title.
+    let cjk = player
+        .concat()
+        .chars()
+        .all(|c| ('\u{3040}'..='\u{9fff}').contains(&c));
+    if player.len() < 2 && !subtitle && !cjk {
         return None;
     }
     let article = |p: &[String]| ["the", "a", "an"].contains(&p[0].as_str()) && p[1..] == player;
@@ -1558,11 +1564,12 @@ fn fold(s: &str) -> String {
         .collect()
 }
 
-/// The words of the text. Chinese, Japanese, and Thai have no spaces, so a
-/// dictionary or a model divides them.
+/// The words of the text. Thai, Lao, Khmer, and Burmese have no spaces, so a
+/// model divides them. A run of Chinese or Japanese stays one word, because
+/// the dictionaries for them add about 2.4 MB to the binary.
 fn words(s: &str) -> impl Iterator<Item = &str> {
     let mut start = 0;
-    WordSegmenter::new_auto(Default::default())
+    WordSegmenter::new_lstm(Default::default())
         .segment_str(s)
         .iter_with_word_type()
         .filter_map(move |(end, kind)| {
@@ -1724,9 +1731,11 @@ mod tests {
         assert_eq!(score("🪐", "❤️"), None);
         // Full-width brackets, words without spaces, and `ß`.
         assert_eq!(
-            score("上を向いて歩こう（SUKIYAKI）", "上を向いて歩こう"),
+            score("Sukiyaki Song（上を向いて歩こう）", "Sukiyaki Song"),
             Some(1)
         );
+        assert_eq!(score("ความฝันกับจักรวาล (Dream)", "ความฝันกับจักรวาล"), Some(1));
+        assert_eq!(score("夜に駆ける (Yoru Ni Kakeru)", "夜に駆ける"), Some(3));
         assert_eq!(score("上を向いて歩こう", "上を向いて"), None);
         assert_eq!(score("Strassenjunge", "Straßenjunge"), Some(0));
         assert!(same("Édith Piaf", "Edith PIAF"));
