@@ -78,8 +78,17 @@ Lyvu sends playback commands to real players.
   not add Writer when the document has Lyricist or Composer.
 - `net::find_artist` finds an artist through a Wikidata search for items with
   a MusicBrainz artist ID (`haswbstatement:P434`). `net::song` searches for
-  items with that performer (`haswbstatement:P175=Q…`). A hit counts only when
-  its label or an alias is the name.
+  items with that performer (`haswbstatement:P175=Q…`). An artist hit counts
+  only when its label or an alias is the name.
+- `net::title_score` compares song titles for Wikidata, Genius, iTunes,
+  Deezer, and MusicBrainz. The same title gives 0. Case, accents,
+  punctuation, and `&` against `and` do not count. Else one part of the hit
+  (divided by brackets, commas, and similar marks) must be the player title,
+  and the score is the number of the other words. A one-word title must be
+  the same, unless the hit starts with a part in brackets. A version word
+  such as `live` or `mix` in another part rejects the hit. Each source takes
+  the hits with the lowest score. Wikidata takes only song items. MusicBrainz
+  rejects a recording with a version word in its disambiguation note.
 - Wikidata keeps most names in the `mul` language, not in `en`. Ask for
   `en|mul`, and use `mul` when `en` is missing.
 - A song often has several items: the song, its singles, and releases.
