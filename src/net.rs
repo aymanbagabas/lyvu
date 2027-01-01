@@ -266,23 +266,22 @@ pub fn song(track: &Track) -> Result<Doc> {
     let hits = search(&format!("{filter} \"{}\"", unquote(&title)), 10)?;
     let found = entities(&hits, "labels|aliases|descriptions|claims|sitelinks")?;
     let artist_lower = track.artist.to_lowercase();
-    let mut items: Vec<&Value> = hits
-        .iter()
-        .filter_map(|id| found.get(id))
-        .filter(|e| named(e, &title))
-        .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower))
-        .collect();
+    let is_song = |e: &Value| {
+        ids(e, "P31")
+            .iter()
+            .any(|t| SONG_TYPES.contains(&t.as_str()))
+    };
+    // An album such as `The Dock of the Bay` must have the same title.
+    let mut items = best_title(
+        hits.iter()
+            .filter_map(|id| found.get(id))
+            .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower)),
+        |e| titled(e, &title).filter(|s| *s == 0 || is_song(e)),
+    );
     // Wikidata keeps the song, its singles, and some releases as separate
     // items. The song with a Wikipedia article comes first. The others fill
     // the facts that it does not have.
-    items.sort_by_key(|e| {
-        (
-            enwiki(e).is_none(),
-            !ids(e, "P31")
-                .iter()
-                .any(|t| SONG_TYPES.contains(&t.as_str())),
-        )
-    });
+    items.sort_by_key(|e| (enwiki(e).is_none(), !is_song(e)));
     let Some(main) = items.first() else {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
@@ -491,22 +490,21 @@ fn find_artist(name: &str) -> Result<Option<Value>> {
 /// The largest image that Lyvu downloads, in bytes.
 const MAX_IMAGE: u64 = 10 << 20;
 
-/// The hits in `hits` whose title and first artist are those of the track.
+/// The hits in `hits` whose first artist is that of the track, and whose
+/// title fits the track best (see [`title_score`]).
 fn same_track<'a>(
     track: &Track,
     hits: &'a Value,
     title: impl Fn(&Value) -> &Value,
     artist: impl Fn(&Value) -> &Value,
 ) -> Vec<&'a Value> {
-    let (want_title, want_artist) = (clean_title(&track.title), first_artist(&track.artist));
-    hits.as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            same(&clean_title(&text(title(r))), &want_title)
-                && (want_artist.is_empty() || same(first_artist(&text(artist(r))), want_artist))
-        })
-        .collect()
+    let want_artist = first_artist(&track.artist);
+    best_title(
+        hits.as_array().into_iter().flatten().filter(|r| {
+            want_artist.is_empty() || same(first_artist(&text(artist(r))), want_artist)
+        }),
+        |r| title_score(&text(title(r)), &track.title),
+    )
 }
 
 /// Finds the cover of the track with the iTunes Search API. A hit counts
@@ -761,13 +759,23 @@ fn label(e: &Value) -> String {
     })
 }
 
+/// The label and the aliases of the item.
+fn names(e: &Value) -> impl Iterator<Item = String> + '_ {
+    let aliases = ["en", "mul"]
+        .iter()
+        .flat_map(|lang| e["aliases"][lang].as_array().into_iter().flatten())
+        .map(|a| text(&a["value"]));
+    std::iter::once(label(e)).chain(aliases)
+}
+
 /// Tells if a label or an alias of the item is the name.
 fn named(e: &Value, name: &str) -> bool {
-    same(&label(e), name)
-        || ["en", "mul"]
-            .iter()
-            .flat_map(|lang| e["aliases"][lang].as_array().into_iter().flatten())
-            .any(|a| same(&text(&a["value"]), name))
+    names(e).any(|n| same(&n, name))
+}
+
+/// The best [`title_score`] of the label and the aliases of the item.
+fn titled(e: &Value, title: &str) -> Option<usize> {
+    names(e).filter_map(|n| title_score(&n, title)).min()
 }
 
 fn description(e: &Value) -> String {
@@ -858,16 +866,20 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
             .find(|rel| same(&clean_title(&text(&rel["title"])), album))
             .cloned()
     };
+    // The note tells a live recording or a mix from the studio one. A comma
+    // and not brackets, so that `clean_title` keeps the note.
+    let recordings = best_title(recordings.iter().filter(fits), |r| {
+        let note = text(&r["disambiguation"]);
+        title_score(&format!("{}, {note}", text(&r["title"])), &title)
+    });
     // Prefer the recording on the album that plays. Else prefer the
     // earliest one, which is usually the original and not a compilation.
     let rec = recordings
         .iter()
-        .filter(fits)
         .find(|r| on_album(r).is_some())
         .or_else(|| {
             recordings
                 .iter()
-                .filter(fits)
                 .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
         });
     let Some(rec) = rec else {
@@ -1309,13 +1321,10 @@ pub fn genius_song(token: &str, track: &Track) -> Result<Option<Genius>> {
     let title = clean_title(&track.title);
     let artist = first_artist(&track.artist);
     let found = genius(token, "search", &[("q", &format!("{artist} {title}"))])?;
-    let Some(id) = genius_hits(&found)
-        .find(|r| {
-            same(&clean_title(&text(&r["title"])), &title)
-                && (artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist))
-        })
-        .and_then(|r| r["id"].as_u64())
-    else {
+    let hits = genius_hits(&found)
+        .filter(|r| artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist));
+    let best = best_title(hits, |r| title_score(&text(&r["title"]), &title));
+    let Some(id) = best.first().and_then(|r| r["id"].as_u64()) else {
         return Ok(None);
     };
     let song = genius(token, &format!("songs/{id}"), &[("text_format", "plain")])?;
@@ -1424,6 +1433,104 @@ fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a == b
 }
 
+/// Words that make a longer title another recording of the song.
+const VERSIONS: [&str; 12] = [
+    "live",
+    "remix",
+    "mix",
+    "acoustic",
+    "demo",
+    "instrumental",
+    "karaoke",
+    "cover",
+    "edit",
+    "version",
+    "remaster",
+    "remastered",
+];
+
+/// Tells how well the title of a hit fits the title from the player, after
+/// [`clean_title`]. Case, accents, and punctuation do not count, and `&` is
+/// the same as `and`. The same title gives 0. Else a part of the hit title
+/// must be the player title, such as `Say It Ain't So` in `Say It Ain't So,
+/// Joe`, and the score is the number of the other words. Punctuation
+/// divides the parts, so `Sweet Child` is not a part of `Sweet Child O'
+/// Mine`. A part can start with `the`, `a`, or `an`, as in `(Sittin' On) The
+/// Dock of the Bay`. A hit with another word such as `live` is another
+/// recording.
+fn title_score(hit: &str, player: &str) -> Option<usize> {
+    let (hit, player) = (clean_title(hit), clean_title(player));
+    if same(&hit, &player) {
+        return Some(0);
+    }
+    let parts = |s: &str| -> Vec<Vec<String>> {
+        s.replace(" - ", ",")
+            .replace('&', " and ")
+            .split(|c: char| "()[],:;/\"“”".contains(c))
+            .map(|p| {
+                p.split_whitespace()
+                    .map(|w| {
+                        w.chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .flat_map(char::to_lowercase)
+                            .map(plain)
+                            .collect::<String>()
+                    })
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    // A one-word title such as `Hello` is not `Hello, Goodbye`, but a
+    // leading part in parentheses is a subtitle, as in `(I Can't Get No)
+    // Satisfaction`.
+    let subtitle = hit.starts_with('(');
+    let (hit, player) = (parts(&hit), parts(&player).concat());
+    let words = hit.concat();
+    if words == player {
+        return Some(0);
+    }
+    if player.len() < 2 && !subtitle {
+        return None;
+    }
+    let article = |p: &[String]| ["the", "a", "an"].contains(&p[0].as_str()) && p[1..] == player;
+    let at = hit.iter().position(|p| *p == player || article(p))?;
+    let mut others = hit.iter().enumerate().filter(|(i, _)| *i != at);
+    let version = others.any(|(_, p)| p.iter().any(|w| VERSIONS.contains(&w.as_str())));
+    (!version).then_some(words.len() - player.len())
+}
+
+/// The letter without its accent, for the common Latin letters.
+fn plain(c: char) -> char {
+    match c {
+        'à'..='å' => 'a',
+        'ç' => 'c',
+        'è'..='ë' => 'e',
+        'ì'..='ï' => 'i',
+        'ñ' => 'n',
+        'ò'..='ö' => 'o',
+        'ù'..='ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        _ => c,
+    }
+}
+
+/// The hits with the best [`title_score`]: the same title, else the titles
+/// with the fewest other words.
+fn best_title<'a>(
+    hits: impl Iterator<Item = &'a Value>,
+    score: impl Fn(&Value) -> Option<usize>,
+) -> Vec<&'a Value> {
+    let scored: Vec<_> = hits.filter_map(|h| Some((score(h)?, h))).collect();
+    let best = scored.iter().map(|(s, _)| *s).min();
+    scored
+        .into_iter()
+        .filter(|(s, _)| Some(*s) == best)
+        .map(|(_, h)| h)
+        .collect()
+}
+
 /// Removes quotes, which would end a phrase in a search.
 fn unquote(s: &str) -> String {
     s.replace('"', " ")
@@ -1502,6 +1609,27 @@ mod tests {
         assert_eq!(clean_title("Hey - You"), "Hey - You");
         assert_eq!(clean_title("Help! (Live)"), "Help! (Live)");
         assert_eq!(clean_title("Bohemian Rhapsody.m4a"), "Bohemian Rhapsody");
+    }
+
+    #[test]
+    fn fits_player_titles_to_hit_titles() {
+        let score = title_score;
+        assert_eq!(score("Hey Jude - Remastered 2015", "Hey Jude"), Some(0));
+        assert_eq!(score("Bamboléo", "Bamboleo"), Some(0));
+        assert_eq!(score("Rock and Roll", "Rock & Roll"), Some(0));
+        assert_eq!(score("Say It Ain't So, Joe", "Say It Ain't So"), Some(1));
+        assert_eq!(
+            score("(Sittin' On) The Dock of the Bay", "Dock of the Bay"),
+            Some(3)
+        );
+        assert_eq!(
+            score("(I Can't Get No) Satisfaction", "Satisfaction"),
+            Some(4)
+        );
+        assert_eq!(score("Hello, Goodbye", "Hello"), None);
+        assert_eq!(score("Sweet Child O' Mine", "Sweet Child"), None);
+        assert_eq!(score("Hotel California (Live)", "Hotel California"), None);
+        assert_eq!(score("Free Bird, Live at Fox", "Free Bird"), None);
     }
 
     #[test]
