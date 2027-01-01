@@ -255,6 +255,13 @@ const SONG_TYPES: [&str; 3] = ["Q7366", "Q134556", "Q105543609"];
 /// "part of" can also point to a medley or a series.
 const ALBUM_TYPES: [&str; 5] = ["Q482994", "Q208569", "Q209939", "Q222910", "Q169930"];
 
+/// Tells if the item is a song and not an album with the title of the song.
+fn is_song(e: &Value) -> bool {
+    ids(e, "P31")
+        .iter()
+        .any(|t| SONG_TYPES.contains(&t.as_str()))
+}
+
 pub fn song(track: &Track) -> Result<Doc> {
     let title = clean_title(&track.title);
     let artist = match first_artist(&track.artist) {
@@ -275,11 +282,7 @@ pub fn song(track: &Track) -> Result<Doc> {
         .iter()
         .filter_map(|id| found.get(id))
         .filter(|e| named(e, &title))
-        .filter(|e| {
-            ids(e, "P31")
-                .iter()
-                .any(|t| SONG_TYPES.contains(&t.as_str()))
-        })
+        .filter(|e| is_song(e))
         .filter(|e| artist.is_some() || description(e).to_lowercase().contains(&artist_lower))
         .collect();
     // Wikidata keeps the song and its singles as separate items. The song
@@ -1496,6 +1499,15 @@ pub fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_songs_and_not_albums() {
+        let item = |t: &str| serde_json::json!({"claims": {"P31": [{"mainsnak": {"datavalue": {"value": {"id": t}}}}]}});
+        for t in SONG_TYPES {
+            assert!(is_song(&item(t)));
+        }
+        assert!(!is_song(&item("Q482994")));
+    }
 
     #[test]
     fn cleans_version_notes_from_titles() {
