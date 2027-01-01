@@ -18,7 +18,7 @@ use icu_casemap::CaseMapper;
 use icu_normalizer::properties::CanonicalCombiningClassMap;
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::CodePointMapData;
-use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+use icu_properties::props::GeneralCategory;
 use icu_segmenter::WordSegmenter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1559,8 +1559,13 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
 fn fold(s: &str) -> String {
     let classes = CanonicalCombiningClassMap::new();
     let kinds = CodePointMapData::<GeneralCategory>::new();
+    // Variation selectors and enclosing marks, as in emoji, are no text.
     let mark = |c: char| {
-        GeneralCategoryGroup::Mark.contains(kinds.get(c)) && classes.get32_u8(c.into()) < 200
+        matches!(
+            kinds.get(c),
+            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+        ) && !matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+            && classes.get32_u8(c.into()) < 200
     };
     let text = DecomposingNormalizerBorrowed::new_nfkd().normalize(s);
     let key: String = CaseMapper::new()
@@ -1756,6 +1761,7 @@ mod tests {
         assert_eq!(score("𠮷 (Yoshi)", "𠮷"), Some(1));
         assert_eq!(score("〇 (Maru)", "〇"), Some(1));
         assert!(!same("☀️", "❤️"));
+        assert!(same("❤️ Band", "❤ Band"));
     }
 
     #[test]
