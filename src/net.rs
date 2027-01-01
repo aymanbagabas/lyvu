@@ -1501,9 +1501,9 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
             .collect()
     };
     // A one-word title such as `Hello` is not `Hello, Goodbye`, but a
-    // leading part in parentheses is a subtitle, as in `(I Can't Get No)
+    // leading part in brackets is a subtitle, as in `(I Can't Get No)
     // Satisfaction`.
-    let subtitle = hit.starts_with('(');
+    let subtitle = hit.starts_with(['(', '[']);
     let (hit, player) = (parts(&hit), parts(&player).concat());
     let words = hit.concat();
     // A title of emoji only has no words.
@@ -1672,6 +1672,10 @@ mod tests {
         );
         assert_eq!(
             score("(I Can't Get No) Satisfaction", "Satisfaction"),
+            Some(4)
+        );
+        assert_eq!(
+            score("[I Can't Get No] Satisfaction", "Satisfaction"),
             Some(4)
         );
         assert_eq!(score("Hello, Goodbye", "Hello"), None);
