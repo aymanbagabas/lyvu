@@ -14,6 +14,12 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use icu_casemap::CaseMapper;
+use icu_normalizer::properties::CanonicalCombiningClassMap;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
+use icu_properties::CodePointMapData;
+use icu_properties::props::GeneralCategory;
+use icu_segmenter::WordSegmenter;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -294,7 +300,10 @@ pub fn song(track: &Track) -> Result<Doc> {
                 artist.is_some() || description(e).to_lowercase().contains(&artist_lower)
             }))
             .into_iter(),
-            |e| titled(e, &title),
+            |e| {
+                let secs = seconds(e, "P2047").map(|d| d.as_secs_f64());
+                Some((titled(e, &title)?, far(track, secs)))
+            },
         );
     let Some(main) = items.first() else {
         return Ok(vec![Block::Text(
@@ -505,43 +514,66 @@ fn find_artist(name: &str) -> Result<Option<Value>> {
 const MAX_IMAGE: u64 = 10 << 20;
 
 /// The hits in `hits` whose first artist is that of the track, and whose
-/// title fits the track best (see [`title_score`]).
+/// title fits the track best (see [`title_score`]). Of equal titles, a hit
+/// with a length near the track length wins, and then a hit on the album of
+/// the track comes first. `fields` gives the title, the artist, the length
+/// in seconds, and the album of a hit.
 fn same_track<'a>(
     track: &Track,
     hits: &'a Value,
-    title: impl Fn(&Value) -> &Value,
-    artist: impl Fn(&Value) -> &Value,
+    fields: impl Fn(&Value) -> (&Value, &Value, Option<f64>, &Value),
 ) -> Vec<&'a Value> {
     let want_artist = first_artist(&track.artist);
-    best_title(
+    let mut best = best_title(
         hits.as_array().into_iter().flatten().filter(|r| {
-            want_artist.is_empty() || same(first_artist(&text(artist(r))), want_artist)
+            want_artist.is_empty() || same(first_artist(&text(fields(r).1)), want_artist)
         }),
-        |r| title_score(&text(title(r)), &track.title),
-    )
+        |r| {
+            let (title, _, secs, _) = fields(r);
+            let (score, off) = (title_score(&text(title), &track.title)?, far(track, secs));
+            // Other words and another length tell another recording, such
+            // as `Bésame Mucho (En Vivo)`.
+            (score == 0 || !off).then_some((score, off))
+        },
+    );
+    let album = track.album.as_deref().map(clean_title);
+    best.sort_by_key(|r| {
+        !album
+            .as_deref()
+            .is_some_and(|a| same(&clean_title(&text(fields(r).3)), a))
+    });
+    best
+}
+
+/// Tells if the length of a hit, in seconds, is far from the track length,
+/// as for a live recording or a radio edit. An unknown length is not far.
+fn far(track: &Track, secs: Option<f64>) -> bool {
+    match (track.duration, secs) {
+        (Some(d), Some(s)) => (d.as_secs_f64() - s).abs() > 10.0,
+        _ => false,
+    }
 }
 
 /// Finds the cover of the track with the iTunes Search API. A hit counts
-/// only when its title and its first artist are those of the track, and a
-/// hit on the album of the track wins.
+/// only when its title and its first artist are those of the track (see
+/// [`same_track`]).
 pub fn artwork_url(track: &Track) -> Result<Option<String>> {
     let title = clean_title(&track.title);
     let term = format!("{} {title}", first_artist(&track.artist));
     let query = [("term", term.trim()), ("entity", "song"), ("limit", "10")];
     let found = get_json("https://itunes.apple.com/search", &query)?.unwrap_or_default();
-    let hits = same_track(
-        track,
-        &found["results"],
-        |r| &r["trackName"],
-        |r| &r["artistName"],
-    );
-    let album = track.album.as_deref().map(clean_title).unwrap_or_default();
-    let best = hits
-        .iter()
-        .find(|r| same(&clean_title(&text(&r["collectionName"])), &album))
-        .or(hits.first());
+    let hits = same_track(track, &found["results"], |r| {
+        let secs = r["trackTimeMillis"].as_f64().map(|ms| ms / 1000.0);
+        (
+            &r["trackName"],
+            &r["artistName"],
+            secs,
+            &r["collectionName"],
+        )
+    });
     // The address gives the size, and the service makes other sizes.
-    Ok(best
+    Ok(hits
+        .first()
         .and_then(|r| r["artworkUrl100"].as_str())
         .map(|url| url.replace("100x100", "300x300")))
 }
@@ -561,12 +593,15 @@ pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
 /// cover, Deezer gives an address with an empty hash, such as
 /// `/images/cover//1000x1000-...`.
 fn deezer_cover_pick(found: &Value, track: &Track) -> Option<String> {
-    let hits = same_track(
-        track,
-        &found["data"],
-        |r| &r["title"],
-        |r| &r["artist"]["name"],
-    );
+    let hits = same_track(track, &found["data"], |r| {
+        let secs = r["duration"].as_f64();
+        (
+            &r["title"],
+            &r["artist"]["name"],
+            secs,
+            &r["album"]["title"],
+        )
+    });
     hits.into_iter().find_map(|hit| {
         ["cover_xl", "cover_big"]
             .iter()
@@ -1438,16 +1473,10 @@ fn dedup(mut v: Vec<String>) -> Vec<String> {
     v
 }
 
-/// Compares names without case, spaces, and punctuation, so that
+/// Compares names without case, accents, spaces, and punctuation, so that
 /// `Don’t Stop Me Now` is the same as `Don't stop me now`.
 fn same(a: &str, b: &str) -> bool {
-    let key = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    let (a, b) = (key(a), key(b));
+    let (a, b) = (fold(a), fold(b));
     !a.is_empty() && a == b
 }
 
@@ -1486,15 +1515,9 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
             .replace('&', " and ")
             .split(|c: char| "()[],:;/\"“”".contains(c))
             .map(|p| {
-                p.split(|c: char| c.is_whitespace() || c == '-')
-                    .map(|w| {
-                        w.chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .flat_map(char::to_lowercase)
-                            .map(plain)
-                            .collect::<String>()
-                    })
-                    .filter(|w| !w.is_empty())
+                words(p)
+                    .map(fold)
+                    .filter(|w: &String| !w.is_empty())
                     .collect::<Vec<_>>()
             })
             .filter(|p| !p.is_empty())
@@ -1513,7 +1536,13 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     if words.concat() == player.concat() {
         return Some(0);
     }
-    if player.len() < 2 && !subtitle {
+    // A run of Chinese or Japanese is one word (see [`words`]), but it is a
+    // full title.
+    let cjk = player
+        .concat()
+        .chars()
+        .all(|c| matches!(c, '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{9fff}' | '\u{20000}'..='\u{3ffff}'));
+    if player.len() < 2 && !subtitle && !cjk {
         return None;
     }
     let article = |p: &[String]| ["the", "a", "an"].contains(&p[0].as_str()) && p[1..] == player;
@@ -1523,26 +1552,55 @@ fn title_score(hit: &str, player: &str) -> Option<usize> {
     (!version).then_some(words.len() - player.len())
 }
 
-/// The letter without its accent, for the common Latin letters.
-fn plain(c: char) -> char {
-    match c {
-        'à'..='å' => 'a',
-        'ç' => 'c',
-        'è'..='ë' => 'e',
-        'ì'..='ï' => 'i',
-        'ñ' => 'n',
-        'ò'..='ö' => 'o',
-        'ù'..='ü' => 'u',
-        'ý' | 'ÿ' => 'y',
-        _ => c,
+/// The letters and digits of the text without accents and case, for a
+/// compare: `Größe` is `grosse`. Only accent marks (combining classes 200 and
+/// up) go. Other marks make another word, such as kana voiced marks and Thai
+/// tone marks, so they stay.
+fn fold(s: &str) -> String {
+    let classes = CanonicalCombiningClassMap::new();
+    let kinds = CodePointMapData::<GeneralCategory>::new();
+    // Variation selectors and enclosing marks, as in emoji, are no text.
+    let mark = |c: char| {
+        matches!(
+            kinds.get(c),
+            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark
+        ) && !matches!(c, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+            && classes.get32_u8(c.into()) < 200
+    };
+    let text = DecomposingNormalizerBorrowed::new_nfkd().normalize(s);
+    let key: String = CaseMapper::new()
+        .fold_string(&text)
+        .chars()
+        .filter(|&c| c.is_alphanumeric() || mark(c))
+        .collect();
+    // Marks alone, such as the variation selector of an emoji, are no text.
+    if key.chars().any(char::is_alphanumeric) {
+        key
+    } else {
+        String::new()
     }
 }
 
-/// The hits with the best [`title_score`]: the same title, else the titles
-/// with the fewest other words.
-fn best_title<'a>(
+/// The words of the text. Thai, Lao, Khmer, and Burmese have no spaces, so a
+/// model divides them. A run of Chinese or Japanese stays one word, because
+/// the dictionaries for them add about 2.4 MB to the binary.
+fn words(s: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    WordSegmenter::new_lstm(Default::default())
+        .segment_str(s)
+        .iter_with_word_type()
+        .filter_map(move |(end, kind)| {
+            let word = &s[start..end];
+            start = end;
+            kind.is_word_like().then_some(word)
+        })
+}
+
+/// The hits with the best score, such as a [`title_score`]: the same title,
+/// else the titles with the fewest other words.
+fn best_title<'a, K: Ord + Copy>(
     hits: impl Iterator<Item = &'a Value>,
-    score: impl Fn(&Value) -> Option<usize>,
+    score: impl Fn(&Value) -> Option<K>,
 ) -> Vec<&'a Value> {
     let scored: Vec<_> = hits.filter_map(|h| Some((score(h)?, h))).collect();
     let best = scored.iter().map(|(s, _)| *s).min();
@@ -1593,7 +1651,10 @@ pub fn clean_title(title: &str) -> String {
         let s = s.to_lowercase();
         NOTES.iter().any(|n| s.contains(n))
     };
-    let mut out = title.to_owned();
+    // NFKC changes full-width forms, such as `（`, to the ASCII forms.
+    let mut out = ComposingNormalizerBorrowed::new_nfkc()
+        .normalize(title)
+        .into_owned();
     // Some players give the file name as the title.
     for ext in [".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aac"] {
         if out.to_lowercase().ends_with(ext) {
@@ -1685,6 +1746,22 @@ mod tests {
         assert_eq!(score("Free Bird (Live-Acoustic)", "Free Bird"), None);
         assert_eq!(score("Brown-Eyed Girl, Pt. 1", "Brown Eyed Girl"), Some(2));
         assert_eq!(score("🪐", "❤️"), None);
+        // Full-width brackets, words without spaces, and `ß`.
+        assert_eq!(
+            score("Sukiyaki Song（上を向いて歩こう）", "Sukiyaki Song"),
+            Some(1)
+        );
+        assert_eq!(score("ความฝันกับจักรวาล (Dream)", "ความฝันกับจักรวาล"), Some(1));
+        assert_eq!(score("夜に駆ける (Yoru Ni Kakeru)", "夜に駆ける"), Some(3));
+        assert_eq!(score("上を向いて歩こう", "上を向いて"), None);
+        assert_eq!(score("Strassenjunge", "Straßenjunge"), Some(0));
+        assert!(same("Édith Piaf", "Edith PIAF"));
+        assert!(!same("かがみ", "かかみ"));
+        assert!(!same("เก็บ", "เกบ"));
+        assert_eq!(score("𠮷 (Yoshi)", "𠮷"), Some(1));
+        assert_eq!(score("〇 (Maru)", "〇"), Some(1));
+        assert!(!same("☀️", "❤️"));
+        assert!(same("❤️ Band", "❤ Band"));
     }
 
     #[test]
@@ -1784,6 +1861,36 @@ mod tests {
             Some("https://x/images/cover/b/500x500.jpg")
         );
         assert_eq!(deezer_cover_pick(&found, &track("Paul Simon")), None);
+    }
+
+    #[test]
+    fn picks_a_hit_near_the_track_length() {
+        let found = serde_json::json!([
+            {"title": "Bésame Mucho (En Vivo)", "length": 420, "album": "Vivo"},
+            {"title": "Bésame Mucho", "length": 380, "album": "Vivo"},
+            {"title": "Bésame Mucho", "length": 325, "album": "Grandes Éxitos"},
+            {"title": "Bésame Mucho", "length": 324, "album": "Romances"},
+        ]);
+        let track = |duration: Option<u64>| Track {
+            title: "Bésame Mucho".into(),
+            artist: String::new(),
+            album: Some("Romances".into()),
+            duration: duration.map(Duration::from_secs),
+        };
+        let pick = |found: &Value, track: &Track| {
+            same_track(track, found, |r| {
+                (&r["title"], &r["artist"], r["length"].as_f64(), &r["album"])
+            })
+            .iter()
+            .map(|r| r["length"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(pick(&found, &track(Some(324))), [324, 325]);
+        assert_eq!(pick(&found, &track(None)), [324, 380, 325]);
+        // Other words need a near length.
+        let live = serde_json::json!([found[0]]);
+        assert_eq!(pick(&live, &track(Some(324))), [0u64; 0]);
+        assert_eq!(pick(&live, &track(Some(425))), [420]);
     }
 
     #[test]
