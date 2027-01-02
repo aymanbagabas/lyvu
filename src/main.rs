@@ -537,7 +537,7 @@ impl State {
                         _ => doc,
                     };
                     if let Some(full) = full {
-                        if ok {
+                        if ok && !net::is_partial(&full) {
                             cache.store(&full);
                         }
                         send(Fetched::Song(Ok(full)));

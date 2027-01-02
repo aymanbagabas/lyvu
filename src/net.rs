@@ -1071,7 +1071,6 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
     };
     // A partial document must not replace a cached one.
     all &= !linked.as_ref().is_some_and(is_partial);
-    let linked = linked.filter(|d| !is_partial(d));
     let found = linked.is_some();
     if let Some(linked) = linked {
         doc = linked;
