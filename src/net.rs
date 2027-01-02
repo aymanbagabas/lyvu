@@ -607,26 +607,24 @@ pub fn artwork_url(track: &Track) -> Result<Option<String>> {
         .map(|url| url.replace("100x100", "300x300")))
 }
 
-/// Finds the cover of the track on Deezer: by the Deezer ID or an ISRC of
-/// the track (`ids`), else with a track search. A hit of the search counts
-/// only when its title and its first artist are those of the track.
-pub fn deezer_cover(track: &Track, ids: Option<&Ids>) -> Result<Option<String>> {
-    let (deezer, isrcs) = ids.map_or((None, &[][..]), |i| (i.deezer.clone(), &i.isrcs[..]));
-    let keys = deezer
-        .into_iter()
-        .chain(isrcs.iter().map(|c| format!("isrc:{c}")));
-    for key in keys {
-        // A failed lookup leaves the turn to the search. An ID can point to
-        // another edit of the song, so the length must fit too.
+/// Finds the cover of the track on Deezer by its Deezer ID, else by one of
+/// its ISRCs. An ID can point to another edit of the song, so the length
+/// must fit too. A failed lookup tries the next ID.
+pub fn deezer_id_cover(track: &Track, ids: &Ids) -> Option<String> {
+    let keys = ids.deezer.clone().into_iter();
+    let mut keys = keys.chain(ids.isrcs.iter().map(|c| format!("isrc:{c}")));
+    keys.find_map(|key| {
         let found = get_json(&format!("https://api.deezer.com/track/{key}"), &[]);
-        let hit = found
-            .ok()
+        let hit = found.ok().flatten()?;
+        near(track, hit["duration"].as_f64())
+            .then(|| deezer_album_cover(&hit))
             .flatten()
-            .filter(|h| near(track, h["duration"].as_f64()));
-        if let Some(url) = hit.as_ref().and_then(deezer_album_cover) {
-            return Ok(Some(url));
-        }
-    }
+    })
+}
+
+/// Finds the cover of the track with a Deezer track search. A hit counts
+/// only when its title and its first artist are those of the track.
+pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
     let artist = first_artist(&track.artist).replace('"', "");
     let title = clean_title(&track.title).replace('"', "");
     let q = format!("artist:\"{artist}\" track:\"{title}\"");

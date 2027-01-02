@@ -713,10 +713,13 @@ fn load_art(
         }
         _ => {}
     }
-    let sources: [&dyn Fn() -> _; 3] = [
+    // The Deezer IDs come before the Deezer search, as their own source, so
+    // that a broken image of an ID leaves the turn to the search.
+    let sources: [&dyn Fn() -> _; 4] = [
         &|| Ok(player_url.clone()),
         &|| net::artwork_url(track),
-        &|| net::deezer_cover(track, ids),
+        &|| Ok(ids.and_then(|i| net::deezer_id_cover(track, i))),
+        &|| net::deezer_cover(track),
     ];
     load_image(cache, refresh, decode, &sources, send);
 }

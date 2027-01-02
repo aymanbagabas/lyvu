@@ -160,7 +160,8 @@ Lyvu sends playback commands to real players.
   the entry, and the song load replaces it. A failed MusicBrainz keeps it,
   and a full answer without IDs clears it.
 - The artwork comes from the player, else from iTunes
-  (`net::artwork_url`), else from Deezer (`net::deezer_cover`). The artist
+  (`net::artwork_url`), else from Deezer: by the cached IDs
+  (`net::deezer_id_cover`), then by a search (`net::deezer_cover`). The artist
   photo comes from Wikidata, else from Deezer. A source that has no image,
   or whose image fails, gives the turn to the next one (`load_image`).
 - `cache::prune` runs when Lyvu starts. It removes entries whose file time
