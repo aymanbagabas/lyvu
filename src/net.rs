@@ -281,7 +281,9 @@ fn songs<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
 /// The properties of a song item that `song_doc` reads.
 const SONG_PROPS: &str = "labels|aliases|descriptions|claims|sitelinks";
 
-pub fn song(track: &Track) -> Result<Doc> {
+/// Makes the song document. The Wikidata item from the IDs of the track
+/// (`qid`) joins the items of the title search when the search misses it.
+pub fn song(track: &Track, qid: Option<&str>) -> Result<Doc> {
     let title = clean_title(&track.title);
     let artist = match first_artist(&track.artist) {
         "" => None,
@@ -308,6 +310,17 @@ pub fn song(track: &Track) -> Result<Doc> {
                 Some((titled(e, &title)?, far(track, secs)))
             },
         );
+    // The search also finds the single items of the song, with more facts,
+    // so the linked item joins them. A failed lookup keeps the search.
+    let linked = match qid.filter(|q| !items.iter().any(|e| e["id"] == *q)) {
+        Some(q) => match entities(&[q.to_owned()], SONG_PROPS) {
+            Ok(found) => found,
+            Err(e) if items.is_empty() => return Err(e),
+            Err(_) => HashMap::new(),
+        },
+        None => HashMap::new(),
+    };
+    let items = songs(qid.and_then(|q| linked.get(q)).into_iter().chain(items));
     if items.is_empty() {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
@@ -564,6 +577,12 @@ fn far(track: &Track, secs: Option<f64>) -> bool {
     }
 }
 
+/// Tells if both lengths are known and the hit is not [`far`]. An ID must
+/// pass this, because it skips the title check of a search.
+fn near(track: &Track, secs: Option<f64>) -> bool {
+    track.duration.is_some() && secs.is_some() && !far(track, secs)
+}
+
 /// Finds the cover of the track with the iTunes Search API. A hit counts
 /// only when its title and its first artist are those of the track (see
 /// [`same_track`]).
@@ -588,9 +607,26 @@ pub fn artwork_url(track: &Track) -> Result<Option<String>> {
         .map(|url| url.replace("100x100", "300x300")))
 }
 
-/// Finds the cover of the track with a Deezer track search. A hit counts
+/// Finds the cover of the track on Deezer: by the Deezer ID or an ISRC of
+/// the track (`ids`), else with a track search. A hit of the search counts
 /// only when its title and its first artist are those of the track.
-pub fn deezer_cover(track: &Track) -> Result<Option<String>> {
+pub fn deezer_cover(track: &Track, ids: Option<&Ids>) -> Result<Option<String>> {
+    let (deezer, isrcs) = ids.map_or((None, &[][..]), |i| (i.deezer.clone(), &i.isrcs[..]));
+    let keys = deezer
+        .into_iter()
+        .chain(isrcs.iter().map(|c| format!("isrc:{c}")));
+    for key in keys {
+        // A failed lookup leaves the turn to the search. An ID can point to
+        // another edit of the song, so the length must fit too.
+        let found = get_json(&format!("https://api.deezer.com/track/{key}"), &[]);
+        let hit = found
+            .ok()
+            .flatten()
+            .filter(|h| near(track, h["duration"].as_f64()));
+        if let Some(url) = hit.as_ref().and_then(deezer_album_cover) {
+            return Ok(Some(url));
+        }
+    }
     let artist = first_artist(&track.artist).replace('"', "");
     let title = clean_title(&track.title).replace('"', "");
     let q = format!("artist:\"{artist}\" track:\"{title}\"");
@@ -612,13 +648,15 @@ fn deezer_cover_pick(found: &Value, track: &Track) -> Option<String> {
             &r["album"]["title"],
         )
     });
-    hits.into_iter().find_map(|hit| {
-        ["cover_xl", "cover_big"]
-            .iter()
-            .filter_map(|k| hit["album"][*k].as_str())
-            .find(|url| !url.contains("/cover//"))
-            .map(str::to_owned)
-    })
+    hits.into_iter().find_map(deezer_album_cover)
+}
+
+fn deezer_album_cover(hit: &Value) -> Option<String> {
+    ["cover_xl", "cover_big"]
+        .iter()
+        .filter_map(|k| hit["album"][*k].as_str())
+        .find(|url| !url.contains("/cover//"))
+        .map(str::to_owned)
 }
 
 /// Finds a photo of the artist in Wikidata (P18), as an address on
@@ -892,11 +930,46 @@ impl Extra {
     }
 }
 
-/// Adds the MusicBrainz details to a song document. The document is `None`
-/// when MusicBrainz adds nothing. The flag is `false` when a later lookup
-/// failed: the document then has only the details that loaded, and a cached
-/// document with all the details must stay.
-pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)> {
+/// The IDs of a track in other sources, found through its MusicBrainz
+/// recording. The next load of the track follows them in place of a title
+/// search.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ids {
+    pub recording: String,
+    /// The length of the recording, in seconds.
+    pub length: f64,
+    pub work: Option<String>,
+    pub wikidata: Option<String>,
+    pub isrcs: Vec<String>,
+    pub deezer: Option<String>,
+    /// The Genius page that the recording links to. The page of the work
+    /// is that of the original song, which is wrong for a cover.
+    pub genius: Option<String>,
+}
+
+impl Ids {
+    /// Tells if the IDs fit the track. The cache key has only the artist and
+    /// the title, so another recording, such as a live one, has the IDs too.
+    pub fn fits(&self, track: &Track) -> bool {
+        near(track, Some(self.length))
+    }
+}
+
+/// What `song_more` found.
+pub struct More {
+    /// The document, or `None` when MusicBrainz adds nothing.
+    pub doc: Option<Doc>,
+    /// `false` when a later lookup failed: the document then has only the
+    /// details that loaded, and a cached document with all the details must
+    /// stay.
+    pub all: bool,
+    /// `None` when a MusicBrainz lookup failed, so the cached IDs stay.
+    /// Else the IDs of the track, or `None` when no recording fits.
+    pub ids: Option<Option<Ids>>,
+}
+
+/// Adds the MusicBrainz details to a song document.
+pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
     let mut doc = doc.unwrap_or_default();
 
     let title = clean_title(&track.title);
@@ -945,7 +1018,11 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
                 .min_by_key(|r| r["first-release-date"].as_str().unwrap_or("9999"))
         });
     let Some(rec) = rec else {
-        return Ok((None, true));
+        return Ok(More {
+            doc: None,
+            all: true,
+            ids: Some(None),
+        });
     };
 
     let id = text(&rec["id"]);
@@ -968,7 +1045,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
 
     let full = musicbrainz(
         &format!("recording/{id}"),
-        &[("inc", "work-rels+artist-rels+genres")],
+        &[("inc", "work-rels+artist-rels+genres+isrcs+url-rels")],
     )?
     .unwrap_or_default();
     let work = full["relations"]
@@ -984,6 +1061,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
             keep(r, &mut all)
         })
         .unwrap_or_default();
+    let ids = all.then(|| hub(track, rec, &full, &work));
     // Wikidata search misses some songs that the work links to, such as
     // "Something" by The Beatles.
     let qid = wikidata_link(&work["relations"]);
@@ -991,6 +1069,9 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
         Some(q) if !has_facts(&doc) => keep(song_by_id(track, q), &mut all),
         _ => None,
     };
+    // A partial document must not replace a cached one.
+    all &= !linked.as_ref().is_some_and(is_partial);
+    let linked = linked.filter(|d| !is_partial(d));
     let found = linked.is_some();
     if let Some(linked) = linked {
         doc = linked;
@@ -1022,23 +1103,53 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
         extra.story = qid.and_then(|q| keep(story_of(&q), &mut all));
     }
 
-    Ok(((fill(&mut doc, extra, STORY) || found).then_some(doc), all))
+    let doc = (fill(&mut doc, extra, STORY) || found).then_some(doc);
+    Ok(More { doc, all, ids })
 }
 
 /// The song document of a Wikidata item, or `None` when the item is not a
-/// song. A failed Wikipedia story is an error, so that a cached document
-/// stays.
+/// song.
 fn song_by_id(track: &Track, qid: &str) -> Result<Option<Doc>> {
     let found = entities(&[qid.to_owned()], SONG_PROPS)?;
     let items = songs(found.get(qid));
     if items.is_empty() {
         return Ok(None);
     }
-    let doc = song_doc(track, &items)?;
-    if is_partial(&doc) {
-        return Err(PARTIAL.into());
+    song_doc(track, &items).map(Some)
+}
+
+/// The IDs of the recording that MusicBrainz chose, with its `full` lookup
+/// and its `work`. The recording must have the length and the title of the
+/// track, so that the IDs of a mix or an edit never stick to it.
+fn hub(track: &Track, rec: &Value, full: &Value, work: &Value) -> Option<Ids> {
+    let secs = rec["length"].as_f64().or(full["length"].as_f64());
+    let secs = secs.map(|ms| ms / 1000.0);
+    let title = title_score(&text(&rec["title"]), &clean_title(&track.title));
+    if !near(track, secs) || title.is_none() {
+        return None;
     }
-    Ok(Some(doc))
+    let link = |site: &str| {
+        let urls = full["relations"].as_array().into_iter().flatten();
+        urls.filter_map(|r| r["url"]["resource"].as_str())
+            .find(|u| u.starts_with(site))
+            .map(str::to_owned)
+    };
+    let deezer = link("https://www.deezer.com/track/");
+    let deezer = deezer.and_then(|u| u.rsplit('/').next().map(str::to_owned));
+    Some(Ids {
+        recording: text(&rec["id"]),
+        length: secs?,
+        work: work["id"].as_str().map(str::to_owned),
+        wikidata: wikidata_link(&work["relations"]),
+        isrcs: full["isrcs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(text)
+            .collect(),
+        deezer,
+        genius: link("https://genius.com/"),
+    })
 }
 
 /// The value of a lookup. A failed lookup gives `None` and clears `all`.
@@ -1407,20 +1518,32 @@ fn genius_about(item: &Value) -> Option<String> {
     (!about.is_empty() && about != "?").then(|| about.to_owned())
 }
 
-pub fn genius_song(token: &str, track: &Track) -> Result<Option<Genius>> {
+/// Finds the song on Genius. Of the hits of the artist, the page that the
+/// MusicBrainz recording links to (`link`) wins over the best title.
+pub fn genius_song(token: &str, track: &Track, link: Option<&str>) -> Result<Option<Genius>> {
     let title = clean_title(&track.title);
     let artist = first_artist(&track.artist);
     let found = genius(token, "search", &[("q", &format!("{artist} {title}"))])?;
-    let hits = genius_hits(&found)
-        .filter(|r| artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist));
-    let best = best_title(hits, |r| title_score(&text(&r["title"]), &title));
-    let Some(id) = best.first().and_then(|r| r["id"].as_u64()) else {
+    let Some(id) = genius_pick(&found, &title, artist, link) else {
         return Ok(None);
     };
     let song = genius(token, &format!("songs/{id}"), &[("text_format", "plain")])?;
     Ok(song["song"]
         .is_object()
         .then(|| genius_song_from(&song["song"])))
+}
+
+fn genius_pick(found: &Value, title: &str, artist: &str, link: Option<&str>) -> Option<u64> {
+    let hits: Vec<&Value> = genius_hits(found)
+        .filter(|r| artist.is_empty() || same(&text(&r["primary_artist"]["name"]), artist))
+        .collect();
+    let linked = hits.iter().find(|r| link == r["url"].as_str()).copied();
+    let best = || {
+        best_title(hits.iter().copied(), |r| {
+            title_score(&text(&r["title"]), title)
+        })
+    };
+    linked.or_else(|| best().first().copied())?["id"].as_u64()
 }
 
 fn genius_song_from(song: &Value) -> Genius {
@@ -1748,6 +1871,73 @@ mod tests {
                 Block::Source("https://www.wikidata.org/wiki/Q210485".into()),
             ]
         );
+    }
+
+    #[test]
+    fn keeps_the_ids_of_a_recording_that_fits_the_track() {
+        let track = Track {
+            title: "Shallow".into(),
+            artist: "Lady Gaga".into(),
+            album: None,
+            duration: Some(Duration::from_secs(216)),
+        };
+        let rec =
+            |title: &str, ms: u64| serde_json::json!({"id": "r", "title": title, "length": ms});
+        let full = serde_json::json!({
+            "isrcs": ["USUM71813192"],
+            "relations": [
+                {"url": {"resource": "https://www.deezer.com/track/560736542"}},
+                {"url": {"resource": "https://genius.com/Lady-gaga-and-bradley-cooper-shallow-lyrics"}},
+            ],
+        });
+        let work = serde_json::json!({"id": "w", "relations": [
+            {"type": "wikidata", "url": {"resource": "https://www.wikidata.org/wiki/Q56228837"}},
+        ]});
+        assert_eq!(
+            hub(&track, &rec("Shallow", 215_000), &full, &work),
+            Some(Ids {
+                recording: "r".into(),
+                length: 215.0,
+                work: Some("w".into()),
+                wikidata: Some("Q56228837".into()),
+                isrcs: vec!["USUM71813192".into()],
+                deezer: Some("560736542".into()),
+                genius: Some(
+                    "https://genius.com/Lady-gaga-and-bradley-cooper-shallow-lyrics".into()
+                ),
+            })
+        );
+        // Another edit of the song, or another song, gives no IDs.
+        assert_eq!(hub(&track, &rec("Shallow", 240_000), &full, &work), None);
+        let unknown = Track {
+            duration: None,
+            ..track.clone()
+        };
+        assert_eq!(hub(&unknown, &rec("Shallow", 215_000), &full, &work), None);
+        assert_eq!(
+            hub(&track, &rec("Always Remember Us", 215_000), &full, &work),
+            None
+        );
+    }
+
+    #[test]
+    fn takes_the_genius_song_of_the_recording_link() {
+        let hit = |id: u64, title: &str, artist: &str, url: &str| {
+            serde_json::json!({"type": "song", "result": {
+                "id": id, "title": title, "url": url, "primary_artist": {"name": artist},
+            }})
+        };
+        let found = serde_json::json!({"hits": [
+            hit(1, "Hurt", "Nine Inch Nails", "https://genius.com/Nine-inch-nails-hurt-lyrics"),
+            hit(2, "Hurt (Live)", "Johnny Cash", "https://genius.com/Johnny-cash-hurt-live-lyrics"),
+            hit(3, "Hurt", "Johnny Cash", "https://genius.com/Johnny-cash-hurt-lyrics"),
+        ]});
+        let live = Some("https://genius.com/Johnny-cash-hurt-live-lyrics");
+        assert_eq!(genius_pick(&found, "Hurt", "Johnny Cash", None), Some(3));
+        assert_eq!(genius_pick(&found, "Hurt", "Johnny Cash", live), Some(2));
+        // The link does not pass over the artist check.
+        let other = Some("https://genius.com/Nine-inch-nails-hurt-lyrics");
+        assert_eq!(genius_pick(&found, "Hurt", "Johnny Cash", other), Some(3));
     }
 
     #[test]
