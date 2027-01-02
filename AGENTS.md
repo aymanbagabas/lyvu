@@ -157,7 +157,8 @@ Lyvu sends playback commands to real players.
 - The `ids` entry (`net::Ids`, key `cache::track_key`) keeps the IDs that
   the song load found. The song, Genius, and artwork loads read it when they
   start, so new IDs take effect at the next load of the track. `R` ignores
-  the entry, and the song load replaces it. A failed MusicBrainz keeps it.
+  the entry, and the song load replaces it. A failed MusicBrainz keeps it,
+  and a full answer without IDs clears it.
 - The artwork comes from the player, else from iTunes
   (`net::artwork_url`), else from Deezer (`net::deezer_cover`). The artist
   photo comes from Wikidata, else from Deezer. A source that has no image,

@@ -526,9 +526,12 @@ impl State {
                     }
                     let more = net::song_more(&track, doc.clone());
                     // The next load of the track follows the IDs. A failure
-                    // keeps the IDs in the cache.
-                    if let Ok(net::More { ids: Some(ids), .. }) = &more {
-                        ids_cache.store(ids);
+                    // keeps the IDs in the cache, but a full answer without
+                    // IDs clears them, so that `R` can drop wrong IDs.
+                    if let Ok(more) = &more
+                        && more.all
+                    {
+                        ids_cache.store(&more.ids);
                     }
                     let full = match more {
                         Ok(more) if more.all || !cached => more.doc.or(doc),
@@ -723,7 +726,10 @@ fn load_art(
 /// The IDs that an earlier load of the track found. `R` (`refresh`) skips
 /// them, and the song load replaces them.
 fn cached_ids(cache: &cache::Writer, refresh: bool) -> Option<net::Ids> {
-    (!refresh).then(|| cache.load()).flatten()
+    (!refresh)
+        .then(|| cache.load::<Option<_>>())
+        .flatten()
+        .flatten()
 }
 
 /// Sends the cached value, if any, then asks the web with `load`. A value
