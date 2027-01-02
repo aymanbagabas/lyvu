@@ -525,13 +525,11 @@ impl State {
                         send(Fetched::Song(r));
                     }
                     let more = net::song_more(&track, doc.clone());
-                    // The next load of the track follows the IDs. A failure
-                    // keeps the IDs in the cache, but a full answer without
-                    // IDs clears them, so that `R` can drop wrong IDs.
-                    if let Ok(more) = &more
-                        && more.all
-                    {
-                        ids_cache.store(&more.ids);
+                    // The next load of the track follows the IDs. A failed
+                    // MusicBrainz keeps the IDs in the cache, but an answer
+                    // without IDs clears them, so that `R` can drop wrong IDs.
+                    if let Ok(net::More { ids: Some(ids), .. }) = &more {
+                        ids_cache.store(ids);
                     }
                     let full = match more {
                         Ok(more) if more.all || !cached => more.doc.or(doc),

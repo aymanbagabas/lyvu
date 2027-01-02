@@ -282,7 +282,7 @@ fn songs<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
 const SONG_PROPS: &str = "labels|aliases|descriptions|claims|sitelinks";
 
 /// Makes the song document. The Wikidata item from the IDs of the track
-/// (`qid`) replaces the result of the title search when the search misses it.
+/// (`qid`) joins the items of the title search when the search misses it.
 pub fn song(track: &Track, qid: Option<&str>) -> Result<Doc> {
     let title = clean_title(&track.title);
     let artist = match first_artist(&track.artist) {
@@ -311,12 +311,16 @@ pub fn song(track: &Track, qid: Option<&str>) -> Result<Doc> {
             },
         );
     // The search also finds the single items of the song, with more facts,
-    // so the QID only replaces a search that misses its item.
-    if let Some(q) = qid.filter(|q| !items.iter().any(|e| e["id"] == *q))
-        && let Some(doc) = song_by_id(track, q)?
-    {
-        return Ok(doc);
-    }
+    // so the linked item joins them. A failed lookup keeps the search.
+    let linked = match qid.filter(|q| !items.iter().any(|e| e["id"] == *q)) {
+        Some(q) => match entities(&[q.to_owned()], SONG_PROPS) {
+            Ok(found) => found,
+            Err(e) if items.is_empty() => return Err(e),
+            Err(_) => HashMap::new(),
+        },
+        None => HashMap::new(),
+    };
+    let items = songs(qid.and_then(|q| linked.get(q)).into_iter().chain(items));
     if items.is_empty() {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
@@ -573,6 +577,12 @@ fn far(track: &Track, secs: Option<f64>) -> bool {
     }
 }
 
+/// Tells if both lengths are known and the hit is not [`far`]. An ID must
+/// pass this, because it skips the title check of a search.
+fn near(track: &Track, secs: Option<f64>) -> bool {
+    track.duration.is_some() && secs.is_some() && !far(track, secs)
+}
+
 /// Finds the cover of the track with the iTunes Search API. A hit counts
 /// only when its title and its first artist are those of the track (see
 /// [`same_track`]).
@@ -612,7 +622,7 @@ pub fn deezer_cover(track: &Track, ids: Option<&Ids>) -> Result<Option<String>> 
         let hit = found
             .ok()
             .flatten()
-            .filter(|h| !far(track, h["duration"].as_f64()));
+            .filter(|h| near(track, h["duration"].as_f64()));
         if let Some(url) = hit.as_ref().and_then(deezer_album_cover) {
             return Ok(Some(url));
         }
@@ -943,9 +953,9 @@ pub struct More {
     /// details that loaded, and a cached document with all the details must
     /// stay.
     pub all: bool,
-    /// The IDs of the track, or `None` when MusicBrainz failed or found no
-    /// recording that fits.
-    pub ids: Option<Ids>,
+    /// `None` when a MusicBrainz lookup failed, so the cached IDs stay.
+    /// Else the IDs of the track, or `None` when no recording fits.
+    pub ids: Option<Option<Ids>>,
 }
 
 /// Adds the MusicBrainz details to a song document.
@@ -1001,7 +1011,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
         return Ok(More {
             doc: None,
             all: true,
-            ids: None,
+            ids: Some(None),
         });
     };
 
@@ -1041,7 +1051,7 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<More> {
             keep(r, &mut all)
         })
         .unwrap_or_default();
-    let ids = all.then(|| hub(track, rec, &full, &work)).flatten();
+    let ids = all.then(|| hub(track, rec, &full, &work));
     // Wikidata search misses some songs that the work links to, such as
     // "Something" by The Beatles.
     let qid = wikidata_link(&work["relations"]);
@@ -1102,9 +1112,10 @@ fn song_by_id(track: &Track, qid: &str) -> Result<Option<Doc>> {
 /// and its `work`. The recording must have the length and the title of the
 /// track, so that the IDs of a mix or an edit never stick to it.
 fn hub(track: &Track, rec: &Value, full: &Value, work: &Value) -> Option<Ids> {
-    let secs = rec["length"].as_f64().map(|ms| ms / 1000.0);
+    let secs = rec["length"].as_f64().or(full["length"].as_f64());
+    let secs = secs.map(|ms| ms / 1000.0);
     let title = title_score(&text(&rec["title"]), &clean_title(&track.title));
-    if far(track, secs) || title.is_none() {
+    if !near(track, secs) || title.is_none() {
         return None;
     }
     let link = |site: &str| {
@@ -1886,6 +1897,11 @@ mod tests {
         );
         // Another edit of the song, or another song, gives no IDs.
         assert_eq!(hub(&track, &rec("Shallow", 240_000), &full, &work), None);
+        let unknown = Track {
+            duration: None,
+            ..track.clone()
+        };
+        assert_eq!(hub(&unknown, &rec("Shallow", 215_000), &full, &work), None);
         assert_eq!(
             hub(&track, &rec("Always Remember Us", 215_000), &full, &work),
             None
