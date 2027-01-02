@@ -933,9 +933,11 @@ impl Extra {
 /// The IDs of a track in other sources, found through its MusicBrainz
 /// recording. The next load of the track follows them in place of a title
 /// search.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ids {
     pub recording: String,
+    /// The length of the recording, in seconds.
+    pub length: f64,
     pub work: Option<String>,
     pub wikidata: Option<String>,
     pub isrcs: Vec<String>,
@@ -943,6 +945,14 @@ pub struct Ids {
     /// The Genius page that the recording links to. The page of the work
     /// is that of the original song, which is wrong for a cover.
     pub genius: Option<String>,
+}
+
+impl Ids {
+    /// Tells if the IDs fit the track. The cache key has only the artist and
+    /// the title, so another recording, such as a live one, has the IDs too.
+    pub fn fits(&self, track: &Track) -> bool {
+        near(track, Some(self.length))
+    }
 }
 
 /// What `song_more` found.
@@ -1128,6 +1138,7 @@ fn hub(track: &Track, rec: &Value, full: &Value, work: &Value) -> Option<Ids> {
     let deezer = deezer.and_then(|u| u.rsplit('/').next().map(str::to_owned));
     Some(Ids {
         recording: text(&rec["id"]),
+        length: secs?,
         work: work["id"].as_str().map(str::to_owned),
         wikidata: wikidata_link(&work["relations"]),
         isrcs: full["isrcs"]
@@ -1886,6 +1897,7 @@ mod tests {
             hub(&track, &rec("Shallow", 215_000), &full, &work),
             Some(Ids {
                 recording: "r".into(),
+                length: 215.0,
                 work: Some("w".into()),
                 wikidata: Some("Q56228837".into()),
                 isrcs: vec!["USUM71813192".into()],

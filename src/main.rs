@@ -442,7 +442,7 @@ impl State {
                 cache::Writer::new("art", cache::art_key(&track), generation, self.live.clone());
             let (track, ids) = (track.clone(), writer("ids"));
             spawn(&self.tx, generation, move |send| {
-                let ids = cached_ids(&ids, refresh);
+                let ids = cached_ids(&ids, refresh, &track);
                 let send = |r| send(Fetched::Art(r));
                 load_art(&id, &track, ids.as_ref(), refresh, &cache, &send)
             });
@@ -488,7 +488,7 @@ impl State {
                 spawn(&self.tx, generation, move |send| {
                     cached(&cache, refresh, &|r| send(Fetched::Genius(view, r)), || {
                         if view == View::Song {
-                            let ids = cached_ids(&ids, refresh);
+                            let ids = cached_ids(&ids, refresh, &track);
                             let link = ids.as_ref().and_then(|i| i.genius.as_deref());
                             net::genius_song(&token, &track, link)
                         } else {
@@ -512,7 +512,7 @@ impl State {
                     if let Some(doc) = hit {
                         send(Fetched::Song(Ok(doc)));
                     }
-                    let ids = cached_ids(&ids_cache, refresh);
+                    let ids = cached_ids(&ids_cache, refresh, &track);
                     let r = net::song(&track, ids.and_then(|i| i.wikidata).as_deref());
                     // A partial document (Wikipedia failed) does not go in
                     // the cache.
@@ -722,12 +722,14 @@ fn load_art(
 }
 
 /// The IDs that an earlier load of the track found. `R` (`refresh`) skips
-/// them, and the song load replaces them.
-fn cached_ids(cache: &cache::Writer, refresh: bool) -> Option<net::Ids> {
+/// them, and the song load replaces them. IDs of another length are those of
+/// another recording with the same title.
+fn cached_ids(cache: &cache::Writer, refresh: bool, track: &Track) -> Option<net::Ids> {
     (!refresh)
-        .then(|| cache.load::<Option<_>>())
+        .then(|| cache.load::<Option<net::Ids>>())
         .flatten()
         .flatten()
+        .filter(|i| i.fits(track))
 }
 
 /// Sends the cached value, if any, then asks the web with `load`. A value

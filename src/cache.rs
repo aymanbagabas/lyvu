@@ -236,6 +236,7 @@ mod tests {
         let cache = Writer::new("test-ids", key.clone(), 0, Arc::new(AtomicU64::new(0)));
         let ids = crate::net::Ids {
             recording: "r".into(),
+            length: 200.0,
             work: Some("w".into()),
             wikidata: Some("Q1".into()),
             isrcs: vec!["GB0000000001".into(), "US0000000002".into()],
