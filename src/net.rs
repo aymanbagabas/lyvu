@@ -278,6 +278,9 @@ fn songs<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<&'a Value> {
     items
 }
 
+/// The properties of a song item that `song_doc` reads.
+const SONG_PROPS: &str = "labels|aliases|descriptions|claims|sitelinks";
+
 pub fn song(track: &Track) -> Result<Doc> {
     let title = clean_title(&track.title);
     let artist = match first_artist(&track.artist) {
@@ -292,7 +295,7 @@ pub fn song(track: &Track) -> Result<Doc> {
         ),
     };
     let hits = search(&format!("{filter} \"{}\"", unquote(&title)), 10)?;
-    let found = entities(&hits, "labels|aliases|descriptions|claims|sitelinks")?;
+    let found = entities(&hits, SONG_PROPS)?;
     let artist_lower = track.artist.to_lowercase();
     let items =
         best_title(
@@ -305,11 +308,18 @@ pub fn song(track: &Track) -> Result<Doc> {
                 Some((titled(e, &title)?, far(track, secs)))
             },
         );
-    let Some(main) = items.first() else {
+    if items.is_empty() {
         return Ok(vec![Block::Text(
             "Wikidata has no song with this title and artist.".into(),
         )]);
-    };
+    }
+    song_doc(track, &items)
+}
+
+/// The song document of the song items of one song. The first item is the
+/// main one.
+fn song_doc(track: &Track, items: &[&Value]) -> Result<Doc> {
+    let main = items[0];
     let claim = |p: &str| {
         items
             .iter()
@@ -888,7 +898,6 @@ impl Extra {
 /// document with all the details must stay.
 pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)> {
     let mut doc = doc.unwrap_or_default();
-    let has_story = has_heading(&doc, STORY);
 
     let title = clean_title(&track.title);
     let mut query = format!("recording:\"{}\"", lucene(&title));
@@ -975,6 +984,17 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
             keep(r, &mut all)
         })
         .unwrap_or_default();
+    // Wikidata search misses some songs that the work links to, such as
+    // "Something" by The Beatles.
+    let qid = wikidata_link(&work["relations"]);
+    let linked = match &qid {
+        Some(q) if !has_facts(&doc) => keep(song_by_id(track, q), &mut all),
+        _ => None,
+    };
+    let found = linked.is_some();
+    if let Some(linked) = linked {
+        doc = linked;
+    }
     let people = |kind: &str| {
         let mut names: Vec<String> = [&full["relations"], &work["relations"]]
             .into_iter()
@@ -997,11 +1017,28 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
         extra.field(name, people(kind));
     }
     extra.field("Genre", genres(&full["genres"]));
-    if !has_story {
-        extra.story = wikidata_link(&work["relations"]).and_then(|q| keep(story_of(&q), &mut all));
+    // The linked document has tried the story already.
+    if !found && !has_heading(&doc, STORY) {
+        extra.story = qid.and_then(|q| keep(story_of(&q), &mut all));
     }
 
-    Ok((fill(&mut doc, extra, STORY).then_some(doc), all))
+    Ok(((fill(&mut doc, extra, STORY) || found).then_some(doc), all))
+}
+
+/// The song document of a Wikidata item, or `None` when the item is not a
+/// song. A failed Wikipedia story is an error, so that a cached document
+/// stays.
+fn song_by_id(track: &Track, qid: &str) -> Result<Option<Doc>> {
+    let found = entities(&[qid.to_owned()], SONG_PROPS)?;
+    let items = songs(found.get(qid));
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let doc = song_doc(track, &items)?;
+    if is_partial(&doc) {
+        return Err(PARTIAL.into());
+    }
+    Ok(Some(doc))
 }
 
 /// The value of a lookup. A failed lookup gives `None` and clears `all`.
@@ -1683,6 +1720,35 @@ pub fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn makes_the_song_document_of_a_linked_item() {
+        // The item that the MusicBrainz work of "Something" links to. It
+        // has no claims that need another request.
+        let item = serde_json::json!({
+            "id": "Q210485",
+            "descriptions": {"en": {"value": "song by the Beatles"}},
+            "claims": {
+                "P31": [{"mainsnak": {"datavalue": {"value": {"id": SONG_TYPES[0]}}}}],
+                "P577": [{"mainsnak": {"datavalue": {"value": {"time": "+1969-10-06T00:00:00Z", "precision": 11}}}}],
+            },
+        });
+        let track = Track {
+            title: "Something".into(),
+            artist: "The Beatles".into(),
+            album: None,
+            duration: None,
+        };
+        let items = songs([&item]);
+        assert_eq!(
+            song_doc(&track, &items).unwrap(),
+            [
+                Block::Text("song by the Beatles".into()),
+                Block::Field("Released", "1969-10-06".into()),
+                Block::Source("https://www.wikidata.org/wiki/Q210485".into()),
+            ]
+        );
+    }
 
     #[test]
     fn takes_songs_and_not_albums() {
