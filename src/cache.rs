@@ -231,6 +231,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_ids_of_a_track_come_back_from_the_cache() {
+        let key = format!("test-{}", std::process::id());
+        let cache = Writer::new("test-ids", key.clone(), 0, Arc::new(AtomicU64::new(0)));
+        let ids = crate::net::Ids {
+            recording: "r".into(),
+            length: 200.0,
+            work: Some("w".into()),
+            wikidata: Some("Q1".into()),
+            isrcs: vec!["GB0000000001".into(), "US0000000002".into()],
+            deezer: Some("1".into()),
+            genius: None,
+        };
+        cache.store(&ids);
+        assert_eq!(cache.load(), Some(ids));
+        if let Some(file) = path("test-ids", &key, "json") {
+            let _ = fs::remove_file(&file);
+            let _ = file.parent().map(fs::remove_dir);
+        }
+    }
+
+    #[test]
     fn an_image_entry_keeps_one_file_of_its_type() {
         let key = format!("test-{}", std::process::id());
         let cache = Writer::new("test-images", key.clone(), 0, Arc::new(AtomicU64::new(0)));
