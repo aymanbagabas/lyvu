@@ -68,6 +68,9 @@ Lyvu sends playback commands to real players.
   Without a cache entry, the view thread sends the Wikidata document first.
   Then it calls `net::song_more` or `net::artist_more` and sends the merged
   document. When MusicBrainz fails, the view stays as it is, with no message.
+- When `net::song` finds no song, `net::song_more` makes the document from
+  the Wikidata item that the work of the MusicBrainz recording links to.
+  Wikidata search misses some songs, such as "Something" by The Beatles.
 - `musicbrainz()` keeps 1.1 s between requests and tries a 503 again, up to
   5 times. Use the MusicBrainz ID from Wikidata (P434) for a lookup by ID,
   because a search is busy more often.
