@@ -1017,7 +1017,8 @@ pub fn song_more(track: &Track, doc: Option<Doc>) -> Result<(Option<Doc>, bool)>
         extra.field(name, people(kind));
     }
     extra.field("Genre", genres(&full["genres"]));
-    if !has_heading(&doc, STORY) {
+    // The linked document has tried the story already.
+    if !found && !has_heading(&doc, STORY) {
         extra.story = qid.and_then(|q| keep(story_of(&q), &mut all));
     }
 
