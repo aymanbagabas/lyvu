@@ -440,9 +440,11 @@ impl State {
         {
             let cache =
                 cache::Writer::new("art", cache::art_key(&track), generation, self.live.clone());
-            let track = track.clone();
+            let (track, ids) = (track.clone(), writer("ids"));
             spawn(&self.tx, generation, move |send| {
-                load_art(&id, &track, refresh, &cache, &|r| send(Fetched::Art(r)))
+                let ids = cached_ids(&ids, refresh, &track);
+                let send = |r| send(Fetched::Art(r));
+                load_art(&id, &track, ids.as_ref(), refresh, &cache, &send)
             });
         }
         if self.view == View::Artist && std::mem::take(&mut self.photo.wanted) {
@@ -471,28 +473,27 @@ impl State {
             });
         }
         if let Some(token) = self.genius_token.clone() {
-            type Fetch = fn(&str, &Track) -> Result<Option<net::Genius>, String>;
             let genius = match self.view {
-                View::Song => Some((
-                    &mut self.genius_song,
-                    writer("genius-song"),
-                    net::genius_song as Fetch,
-                )),
-                View::Artist if !track.artist.is_empty() => Some((
-                    &mut self.genius_artist,
-                    artist_writer("genius-artist"),
-                    net::genius_artist as Fetch,
-                )),
+                View::Song => Some((&mut self.genius_song, writer("genius-song"))),
+                View::Artist if !track.artist.is_empty() => {
+                    Some((&mut self.genius_artist, artist_writer("genius-artist")))
+                }
                 _ => None,
             };
-            if let Some((load, cache, fetch)) = genius
+            if let Some((load, cache)) = genius
                 && let Load::Idle = load
             {
                 *load = Load::Loading;
-                let (track, view) = (track.clone(), self.view);
+                let (track, view, ids) = (track.clone(), self.view, writer("ids"));
                 spawn(&self.tx, generation, move |send| {
                     cached(&cache, refresh, &|r| send(Fetched::Genius(view, r)), || {
-                        fetch(&token, &track)
+                        if view == View::Song {
+                            let ids = cached_ids(&ids, refresh, &track);
+                            let link = ids.as_ref().and_then(|i| i.genius.as_deref());
+                            net::genius_song(&token, &track, link)
+                        } else {
+                            net::genius_artist(&token, &track)
+                        }
                     })
                 });
             }
@@ -504,14 +505,15 @@ impl State {
         match self.view {
             View::Song if matches!(self.song, Load::Idle) => {
                 self.song = Load::Loading;
-                let cache = writer("song");
+                let (cache, ids_cache) = (writer("song"), writer("ids"));
                 spawn(&self.tx, generation, move |send| {
                     let hit = (!refresh).then(|| cache.load::<Doc>()).flatten();
                     let cached = hit.is_some();
                     if let Some(doc) = hit {
                         send(Fetched::Song(Ok(doc)));
                     }
-                    let r = net::song(&track);
+                    let ids = cached_ids(&ids_cache, refresh, &track);
+                    let r = net::song(&track, ids.and_then(|i| i.wikidata).as_deref());
                     // A partial document (Wikipedia failed) does not go in
                     // the cache.
                     let ok = r.as_ref().is_ok_and(|d| !net::is_partial(d));
@@ -522,13 +524,20 @@ impl State {
                     if !cached {
                         send(Fetched::Song(r));
                     }
-                    let full = match net::song_more(&track, doc.clone()) {
-                        Ok((more, all)) if all || !cached => more.or(doc),
+                    let more = net::song_more(&track, doc.clone());
+                    // The next load of the track follows the IDs. A failed
+                    // MusicBrainz keeps the IDs in the cache, but an answer
+                    // without IDs clears them, so that `R` can drop wrong IDs.
+                    if let Ok(net::More { ids: Some(ids), .. }) = &more {
+                        ids_cache.store(ids);
+                    }
+                    let full = match more {
+                        Ok(more) if more.all || !cached => more.doc.or(doc),
                         _ if cached => None,
                         _ => doc,
                     };
                     if let Some(full) = full {
-                        if ok {
+                        if ok && !net::is_partial(&full) {
                             cache.store(&full);
                         }
                         send(Fetched::Song(Ok(full)));
@@ -681,6 +690,7 @@ fn find_player(client: &Client, id: &str) -> nowplaying::Result<Option<Player>> 
 fn load_art(
     id: &str,
     track: &Track,
+    ids: Option<&net::Ids>,
     refresh: bool,
     cache: &cache::Writer,
     send: &dyn Fn(Result<Option<images::Art>, String>),
@@ -703,12 +713,26 @@ fn load_art(
         }
         _ => {}
     }
-    let sources: [&dyn Fn() -> _; 3] = [
+    // The Deezer IDs come before the Deezer search, as their own source, so
+    // that a broken image of an ID leaves the turn to the search.
+    let sources: [&dyn Fn() -> _; 4] = [
         &|| Ok(player_url.clone()),
         &|| net::artwork_url(track),
+        &|| Ok(ids.and_then(|i| net::deezer_id_cover(track, i))),
         &|| net::deezer_cover(track),
     ];
     load_image(cache, refresh, decode, &sources, send);
+}
+
+/// The IDs that an earlier load of the track found. `R` (`refresh`) skips
+/// them, and the song load replaces them. IDs of another length are those of
+/// another recording with the same title.
+fn cached_ids(cache: &cache::Writer, refresh: bool, track: &Track) -> Option<net::Ids> {
+    (!refresh)
+        .then(|| cache.load::<Option<net::Ids>>())
+        .flatten()
+        .flatten()
+        .filter(|i| i.fits(track))
 }
 
 /// Sends the cached value, if any, then asks the web with `load`. A value

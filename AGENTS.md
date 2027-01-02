@@ -68,6 +68,20 @@ Lyvu sends playback commands to real players.
   Without a cache entry, the view thread sends the Wikidata document first.
   Then it calls `net::song_more` or `net::artist_more` and sends the merged
   document. When MusicBrainz fails, the view stays as it is, with no message.
+- When `net::song` finds no song, `net::song_more` makes the document from
+  the Wikidata item that the work of the MusicBrainz recording links to.
+  Wikidata search misses some songs, such as "Something" by The Beatles.
+- `net::song_more` also gives the IDs of the track (`net::Ids`): the
+  recording, the work, the Wikidata item of the work, the ISRCs, and the
+  Deezer track and the Genius page that the recording links to. The
+  recording must be within 10 s of the player length and its title must fit
+  (`net::hub`), so an edit of another length gives no IDs. Each view uses
+  the cached IDs and never waits for them. The Wikidata item replaces a
+  title search that misses it (the search also finds the singles, with more
+  facts). Deezer tries its track ID and then the ISRCs before its search,
+  and a hit must be within 10 s of the player length. Genius prefers the
+  hit of the recording link. Never use the Genius link of a work: it points
+  to the original song, so a cover gets the wrong page.
 - `musicbrainz()` keeps 1.1 s between requests and tries a 503 again, up to
   5 times. Use the MusicBrainz ID from Wikidata (P434) for a lookup by ID,
   because a search is busy more often.
@@ -140,8 +154,14 @@ Lyvu sends playback commands to real players.
   and nothing is cached when Wikidata failed.
 - An entry does not expire. `R` sets `State::refresh`, and the next load
   skips the cache and writes each new result over the old entry.
+- The `ids` entry (`net::Ids`, key `cache::track_key`) keeps the IDs that
+  the song load found. The song, Genius, and artwork loads read it when they
+  start, so new IDs take effect at the next load of the track. `R` ignores
+  the entry, and the song load replaces it. A failed MusicBrainz keeps it,
+  and a full answer without IDs clears it.
 - The artwork comes from the player, else from iTunes
-  (`net::artwork_url`), else from Deezer (`net::deezer_cover`). The artist
+  (`net::artwork_url`), else from Deezer: by the cached IDs
+  (`net::deezer_id_cover`), then by a search (`net::deezer_cover`). The artist
   photo comes from Wikidata, else from Deezer. A source that has no image,
   or whose image fails, gives the turn to the next one (`load_image`).
 - `cache::prune` runs when Lyvu starts. It removes entries whose file time
